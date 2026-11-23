@@ -330,4 +330,83 @@ TestCase {
     compare(Model.detailError("timed out", function(key) { return key === "detail.error" ? "Could not read this: %1" : key }),
       "Could not read this: timed out")
   }
+
+  function lightDevice(name, level, levels, on, extra) {
+    return keyboard(Object.assign({
+      id: String(name), name: String(name),
+      backlight: { on: on !== false, auto: false, level: level, levels: levels, offers: ["level"] }
+    }, extra || {}))
+  }
+
+  // `levels` is 8 for OpenLogi's `level=7/7`: the levels count from 0.
+  function test_osd_percentage_follows_the_level_and_is_zero_when_off() {
+    compare(Model.osdPercentage({ on: true, level: 2, levels: 8 }), 28)
+    compare(Model.osdPercentage({ on: true, level: 7, levels: 8 }), 100)
+    compare(Model.osdPercentage({ on: true, level: 0, levels: 8 }), 0)
+    compare(Model.osdPercentage({ on: false, level: 3, levels: 8 }), 0)
+    compare(Model.osdPercentage({ on: true, level: 2, levels: 0 }), 0)
+    compare(Model.osdPercentage({ on: true, level: 2, levels: 1 }), 0)
+    compare(Model.osdPercentage(null), 0)
+  }
+
+  function test_osd_shows_the_device_whose_level_changed() {
+    var a = lightDevice("MX Keys Mini", 2, 8, true)
+    var b = lightDevice("MX Keys", 4, 8, true)
+    var previous = { "MX Keys Mini": { on: true, level: 2 }, "MX Keys": { on: true, level: 3 } }
+    var decision = Model.osdDevice(previous, [a, b])
+    compare(decision.device.name, "MX Keys")
+    compare(decision.changed, true)
+    compare(decision.percentage, 57)
+    // Nothing changed: the first Device is still the answer, but not a new show.
+    previous["MX Keys"] = { on: true, level: 4 }
+    decision = Model.osdDevice(previous, [a, b])
+    compare(decision.device.name, "MX Keys Mini")
+    compare(decision.changed, false)
+  }
+
+  // A new window opening always shows, but still picks the Device that
+  // changed since the last read, so a press on the second keyboard is right.
+  function test_osd_force_show_prefers_the_device_that_changed() {
+    var a = lightDevice("MX Keys Mini", 2, 8, true)
+    var b = lightDevice("MX Keys", 3, 8, true)
+    var previous = { "MX Keys Mini": { on: true, level: 2 }, "MX Keys": { on: true, level: 2 } }
+    var decision = Model.osdDevice(previous, [a, b], true)
+    compare(decision.device.name, "MX Keys")
+    compare(decision.changed, true)
+    var current = { "MX Keys Mini": { on: true, level: 2 }, "MX Keys": { on: true, level: 3 } }
+    decision = Model.osdDevice(current, [a, b], true)
+    compare(decision.device.name, "MX Keys Mini")
+    compare(decision.changed, true)
+    compare(Model.osdDevice(current, [a, b], false).changed, false)
+  }
+
+  function test_osd_first_read_always_shows_and_ignores_ineligible_devices() {
+    var asleep = lightDevice("Sleeping", 3, 8, true, { online: false })
+    var noCapability = lightDevice("Mouse", 3, 8, true, { capabilities: { backlight: false } })
+    var first = Model.osdDevice(null, [asleep, noCapability, lightDevice("MX Keys Mini", 1, 8, true)])
+    compare(first.device.name, "MX Keys Mini")
+    compare(first.changed, true)
+    compare(first.percentage, 14)
+    compare(Model.osdDevice(null, [asleep]), { device: null, percentage: 0, changed: false })
+  }
+
+  function test_osd_memory_follows_the_name_and_the_on_state() {
+    var memory = Model.osdMemory([lightDevice("MX Keys Mini", 3, 8, false)])
+    compare(memory, { "MX Keys Mini": { on: false, level: 3 } })
+    var decision = Model.osdDevice(memory, [lightDevice("MX Keys Mini", 3, 8, true)])
+    compare(decision.changed, true)
+    compare(decision.percentage, 42)
+  }
+
+  function test_parse_backlights_matches_the_bridge_answer_and_rejects_garbage() {
+    // The shape `openlogi-bridge backlights` prints.
+    var text = JSON.stringify({ blocker: null, devices: [
+      { id: "k", name: "MX Keys Mini", online: true, capabilities: { backlight: true },
+        backlight: { on: true, level: 2, levels: 8 } }, { id: "x" }] })
+    var parsed = Model.parseBacklights(text)
+    compare(parsed.devices.length, 1)
+    compare(Model.osdDevice(null, parsed.devices).percentage, 28)
+    compare(Model.parseBacklights("not json"), null)
+    compare(Model.parseBacklights(JSON.stringify({ devices: [] })).blocker, null)
+  }
 }

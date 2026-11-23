@@ -34,6 +34,13 @@ _Avoid_: Slot, host, profile
 **Current Channel**:
 The Channel the Device is talking to right now. Switching away from it moves the Device to another host.
 
+**Backlight Card**:
+OpenLogi's own on-screen indicator for the keyboard backlight level, a window of class `openlogi-backlight-osd`. The plugin hides it while it runs and shows the OSD instead.
+
+**OSD**:
+Omarchy's on-screen indicator (`omarchy osd`), the one the brightness and volume keys show. The plugin shows it with the keyboard icon when a backlight key changes the level.
+_Avoid_: Popup, toast, notification
+
 **Bar Battery**:
 The battery the bar icon shows: the lowest charge among the online Devices.
 _Avoid_: Main battery

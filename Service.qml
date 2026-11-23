@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Hyprland
 import "Model.js" as Model
 
 // Device state for one bar entry. `openlogi-bridge snapshot` is read on a
@@ -8,6 +9,8 @@ import "Model.js" as Model
 // with --details while it is open, so changes made on the keyboard itself
 // (Fn+Esc, the backlight keys) show up. Changes go out one at a time through
 // `openlogi-bridge set`, shown at once and confirmed by the next snapshot.
+// When OpenLogi's backlight card opens (a Hyprland event), the backlight is
+// read with `openlogi-bridge backlights` and shown in the Omarchy OSD instead.
 Item {
   id: root
 
@@ -25,6 +28,13 @@ Item {
 
   readonly property string bridgePath: String(Qt.resolvedUrl("openlogi-bridge")).replace(/^file:\/\//, "")
   readonly property string phase: Model.phase(root.snap)
+  // OpenLogi's backlight card is an ordinary tiled window. A runtime rule,
+  // applied through `hyprctl eval`, sends it to a hidden special workspace
+  // without focus, so it neither shows nor moves the layout. The plugin writes
+  // no config file: a config reload drops runtime rules, so configreloaded
+  // applies this one again.
+  readonly property string backlightClass: "openlogi-backlight-osd"
+  readonly property string hiddenBacklightRule: "hl.window_rule({ match = { class = \"^openlogi-backlight-osd$\" }, float = true, workspace = \"special silent\", no_initial_focus = true, no_focus = true })"
 
   property var _queue: []
   property var _running: null
@@ -41,6 +51,24 @@ Item {
   // Reads keep asking for the Capability details until one snapshot with
   // Devices lands; a Blocker or a still-searching answer keeps them coming.
   property bool _hasDetails: false
+  // The backlight card's window is open: read the levels until it closes.
+  property bool _osdOpen: false
+  // The address the openwindow event gave, so an unrelated closewindow does
+  // not stop the reads while OpenLogi's card is still open.
+  property string _osdAddress: ""
+  // What the last read saw, keyed by Device name; kept across openings so the
+  // first read can pick the Device that changed.
+  property var _osdSeen: null
+  // The first read of this opening shows even when the level did not change;
+  // the memory is kept across openings so a press on another Device still
+  // shows that Device.
+  property bool _osdForceShow: false
+  // A level read was asked for while one was running: read again after it.
+  property bool _osdAgain: false
+  // The newest percentage that arrived while `omarchy osd` was still running;
+  // shown when it exits, so a fast run of key presses ends on the last level.
+  property var _osdPending: null
+  property bool _ruleAgain: false
 
   function refresh() {
     if (snapshotProcess.running) {
@@ -90,6 +118,94 @@ Item {
     if (root.lowBatteryWarnings) {
       for (var i = 0; i < due.notify.length; i++) root.warn(due.notify[i])
     }
+  }
+
+  function applyHiddenBacklightRule() {
+    if (ruleProcess.running) {
+      root._ruleAgain = true
+      return
+    }
+    ruleProcess.command = ["hyprctl", "eval", root.hiddenBacklightRule]
+    ruleProcess.running = true
+  }
+
+  function readBacklights() {
+    if (backlightsProcess.running) {
+      root._osdAgain = true
+      return
+    }
+    backlightsProcess.command = [root.bridgePath, "backlights"]
+    backlightsProcess.running = true
+  }
+
+  function onBacklights(text) {
+    // A read that lands after the card closed must not flash the OSD.
+    if (!root._osdOpen) return
+    var parsed = Model.parseBacklights(text)
+    if (parsed === null) return
+    var decision = Model.osdDevice(root._osdSeen, parsed.devices, root._osdForceShow)
+    if (decision.device === null) return
+    root._osdSeen = Model.osdMemory(parsed.devices)
+    root._osdForceShow = false
+    if (decision.changed) root.showOsd(decision.percentage)
+  }
+
+  // Omarchy's own keyboard-backlight indicator, so the OSD matches the one
+  // the brightness keys show.
+  function showOsd(percentage) {
+    if (osdProcess.running) {
+      root._osdPending = percentage
+      return
+    }
+    osdProcess.command = ["omarchy", "osd", "-i", "keyboard", "-p", String(percentage)]
+    osdProcess.running = true
+  }
+
+  function showPendingOsd() {
+    if (root._osdPending === null) return
+    var percentage = root._osdPending
+    root._osdPending = null
+    root.showOsd(percentage)
+  }
+
+  function onHyprlandEvent(event) {
+    if (!event || !event.name) return
+    var name = String(event.name)
+    if (name === "configreloaded") {
+      // Runtime rules do not survive a reload.
+      root.applyHiddenBacklightRule()
+      return
+    }
+    if (name === "openwindow") {
+      var fields = String(event.data || "").split(",")
+      if (fields.length < 3 || fields[2] !== root.backlightClass) return
+      root._osdOpen = true
+      root._osdAddress = fields[0]
+      root._osdForceShow = true
+      root.readBacklights()
+      osdTimer.restart()
+    } else if (name === "closewindow" && root._osdOpen) {
+      var closed = String(event.data || "").split(",")[0]
+      if (closed !== root._osdAddress) return
+      root._osdOpen = false
+      root._osdAddress = ""
+      osdTimer.stop()
+    }
+  }
+
+  Component.onCompleted: root.applyHiddenBacklightRule()
+
+  Connections {
+    target: Hyprland
+    function onRawEvent(event) { root.onHyprlandEvent(event) }
+  }
+
+  Timer {
+    id: osdTimer
+    interval: 300
+    repeat: true
+    running: root._osdOpen
+    onTriggered: root.readBacklights()
   }
 
   function warn(notice) {
@@ -159,5 +275,38 @@ Item {
     running: false
     command: []
     onExited: root.flushNotices()
+  }
+
+  Process {
+    id: ruleProcess
+    running: false
+    command: []
+    onExited: function(exitCode) {
+      if (root._ruleAgain) {
+        root._ruleAgain = false
+        root.applyHiddenBacklightRule()
+      }
+    }
+  }
+
+  Process {
+    id: backlightsProcess
+    running: false
+    command: []
+    stdout: StdioCollector { id: backlightsOut; waitForEnd: true }
+    onExited: function(exitCode) {
+      root.onBacklights(backlightsOut.text)
+      if (root._osdAgain) {
+        root._osdAgain = false
+        root.readBacklights()
+      }
+    }
+  }
+
+  Process {
+    id: osdProcess
+    running: false
+    command: []
+    onExited: function(exitCode) { root.showPendingOsd() }
   }
 }

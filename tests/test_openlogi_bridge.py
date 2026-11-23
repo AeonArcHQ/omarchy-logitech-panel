@@ -1,8 +1,11 @@
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader("openlogi_bridge", str(ROOT / "openlogi-bridge"))
@@ -186,6 +189,49 @@ class SnapshotTest(unittest.TestCase):
         self.assertLessEqual(len(device["name"]), bridge.MAX_NAME)
         self.assertEqual(device["kind"], "other")
         self.assertEqual(device["battery"], {"percentage": None, "status": "unknown"})
+
+
+class BacklightsTest(unittest.TestCase):
+    def test_only_online_devices_with_the_capability_are_read(self):
+        raw = json.loads(json.dumps(DEVICES))
+        raw["data"]["devices"].append(dict(raw["data"]["devices"][0], id="bolt 046d:c548", name="MX Mechanical"))
+        raw["data"]["devices"].append(dict(raw["data"]["devices"][0], id="sleeping", name="Sleeping", online=False))
+        raw["data"]["devices"].append(dict(raw["data"]["devices"][0], id="mouse", name="Mouse",
+                                          capabilities={"backlight": False, "fn_lock": False, "easy_switch": False}))
+        fake = healthy(**{"api devices": (0, raw, ""),
+                          "backlight --device MX Mechanical status": (0, BACKLIGHT_AUTO, "")})
+        result = bridge.backlights(fake, solaar=False)
+        self.assertIsNone(result["blocker"])
+        self.assertEqual([d["name"] for d in result["devices"]], ["MX Keys Mini", "MX Mechanical"])
+        self.assertEqual(result["devices"][0]["backlight"]["level"], 2)
+        self.assertTrue(result["devices"][0]["online"])
+        self.assertTrue(result["devices"][0]["capabilities"]["backlight"])
+        self.assertEqual([call[2] for call in fake.calls if call[0] == "backlight"], ["MX Keys Mini", "MX Mechanical"])
+
+    def test_a_blocker_lists_no_devices_and_reads_nothing(self):
+        fake = healthy(**{"api devices": (1, AGENT_DOWN, "")})
+        self.assertEqual(bridge.backlights(fake, solaar=False), {"blocker": "agent", "devices": []})
+        self.assertEqual(fake.calls, [["api", "devices"]])
+
+    def test_an_unreadable_backlight_is_left_out_instead_of_guessed(self):
+        devices = json.loads(json.dumps(DEVICES))
+        devices["data"]["devices"].append(dict(devices["data"]["devices"][0], id="bolt 046d:c548", name="MX Keys Mini"))
+        fake = healthy(**{"api devices": (0, devices, "")})
+        # Both names match each other, so read_backlight refuses both as ambiguous.
+        self.assertEqual(bridge.backlights(fake, solaar=False)["devices"], [])
+
+    def test_solaar_is_a_blocker_even_when_openlogi_answers(self):
+        self.assertEqual(bridge.backlights(healthy(), solaar=True), {"blocker": "solaar", "devices": []})
+
+    def test_the_main_command_dispatches_backlights(self):
+        fake = healthy()
+        out = io.StringIO()
+        with mock.patch.object(bridge, "run_openlogi", fake), \
+                mock.patch.object(bridge, "solaar_running", return_value=False), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(bridge.main(["backlights"]), 0)
+        printed = json.loads(out.getvalue())
+        self.assertEqual(printed["devices"][0]["name"], "MX Keys Mini")
 
 
 class ChangeTest(unittest.TestCase):

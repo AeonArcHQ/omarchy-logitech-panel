@@ -263,6 +263,95 @@ function applySnapshot(previous, text, readDetailed) {
   }
 }
 
+// `openlogi-bridge backlights`: the online Devices that announce the
+// backlight Capability, each with the state the OSD needs. The bridge leaves
+// out Devices it cannot read, so a missing one is simply not shown.
+function parseBacklights(text) {
+  var raw = null
+  try { raw = JSON.parse(String(text || "")) } catch (error) { raw = null }
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.devices)) return null
+  var devices = []
+  for (var i = 0; i < raw.devices.length; i++) {
+    var device = raw.devices[i]
+    if (!device || typeof device !== "object") continue
+    if (typeof device.name !== "string" || !device.backlight || typeof device.backlight !== "object") continue
+    devices.push(device)
+  }
+  return {
+    blocker: typeof raw.blocker === "string" && raw.blocker !== "" ? raw.blocker : null,
+    devices: devices
+  }
+}
+
+// The Devices the OSD may show: online and announcing the backlight
+// Capability, with a state this code can turn into a percentage. The bridge
+// already filters for the Capability and drops unreadable states; checking
+// again keeps a malformed answer from reaching the OSD.
+function osdDevices(devices) {
+  var result = []
+  if (!devices || typeof devices.length !== "number") return result
+  for (var i = 0; i < devices.length; i++) {
+    var device = devices[i]
+    if (!device || device.online !== true) continue
+    if (!device.capabilities || device.capabilities.backlight !== true) continue
+    var backlight = device.backlight
+    if (!backlight || typeof backlight.level !== "number" || typeof backlight.levels !== "number") continue
+    if (backlight.levels <= 0) continue
+    result.push(device)
+  }
+  return result
+}
+
+// The value Omarchy's keyboard-backlight OSD takes: the level as a percentage
+// of the highest one, or 0 while the backlight is off. `levels` counts the
+// levels from 0 (openlogi-bridge adds one to OpenLogi's highest), so the
+// highest is `levels - 1`, as in the panel's slider. Omarchy's own keyboard
+// backlight divides with whole numbers, so this floors too.
+function osdPercentage(backlight) {
+  if (!backlight || backlight.on !== true) return 0
+  if (typeof backlight.level !== "number" || typeof backlight.levels !== "number") return 0
+  var highest = backlight.levels - 1
+  if (highest <= 0 || backlight.level < 0) return 0
+  var percentage = Math.floor(backlight.level * 100 / highest)
+  return Math.max(0, Math.min(100, percentage))
+}
+
+// What the last read saw, keyed by Device name because ids change on
+// reconnect (docs/adr/0001). Used to tell which Device the user just changed.
+function osdMemory(devices) {
+  var memory = {}
+  var eligible = osdDevices(devices)
+  for (var i = 0; i < eligible.length; i++) {
+    memory[String(eligible[i].name)] = { on: eligible[i].backlight.on === true, level: eligible[i].backlight.level }
+  }
+  return memory
+}
+
+// The Device to show and whether to show it. With several Devices, the first
+// one whose level changed since `previous` wins; when none changed the first
+// Device is still the answer. `forceShow` is the first read of a window
+// opening: it shows even when the level matches the last read, but still
+// prefers the Device that changed. `previous` null means there is no earlier
+// read, so the first Device is the only answer.
+function osdDevice(previous, devices, forceShow) {
+  var eligible = osdDevices(devices)
+  if (eligible.length === 0) return { device: null, percentage: 0, changed: false }
+  var chosen = eligible[0]
+  var changed = previous === null || previous === undefined || forceShow === true
+  if (previous !== null && previous !== undefined) {
+    for (var i = 0; i < eligible.length; i++) {
+      var device = eligible[i]
+      var before = previous[String(device.name)]
+      if (!before || before.on !== (device.backlight.on === true) || before.level !== device.backlight.level) {
+        chosen = device
+        changed = true
+        break
+      }
+    }
+  }
+  return { device: chosen, percentage: osdPercentage(chosen.backlight), changed: changed }
+}
+
 // The bridge's answer to a change: "" when it landed, otherwise the text to
 // show under the block. Bridge codes become sentences; OpenLogi's own
 // messages are shown as they come.

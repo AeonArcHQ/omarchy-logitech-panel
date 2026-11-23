@@ -19,6 +19,8 @@ not affiliated with OpenLogi or Logitech.
 - Easy-Switch is read-only: OpenLogi 0.9.0 cannot move a keyboard to another
   channel ([AprilNEA/OpenLogi#650](https://github.com/AprilNEA/OpenLogi/issues/650)).
   Use the Easy-Switch keys.
+- The keyboard's backlight keys show the Omarchy OSD, and OpenLogi's own
+  backlight card is hidden while the plugin runs.
 - A notification at 15% and another at 5%, once per discharge.
 - When something stops the panel from reaching the devices (OpenLogi missing,
   its agent stopped, Solaar holding the devices), the bar shows 󰀦 and the
@@ -61,11 +63,14 @@ omarchy plugin remove com.aeonarc.logitech-panel
 - `openlogi-bridge`: Python helper. `snapshot [--details]` reads OpenLogi's
   JSON API (`openlogi api devices`, `fn-lock`, `easy-switch`) and the
   `openlogi backlight` command, and prints one bounded JSON object.
-  `set <device> fn-lock|backlight <value>` accepts only a fixed vocabulary
-  and refuses devices that are not online.
-- `Model.js`: what the bar, the tooltip, the panel and the warnings show.
+  `backlights` reads the backlight state of the online Devices that have the
+  Capability, for the OSD. `set <device> fn-lock|backlight <value>` accepts
+  only a fixed vocabulary and refuses devices that are not online.
+- `Model.js`: what the bar, the tooltip, the panel, the warnings and the
+  backlight OSD show.
 - `Service.qml`: polls the bridge (every minute with the panel closed, every
-  4 s with it open) and sends changes one at a time.
+  4 s with it open), sends changes one at a time, and hides OpenLogi's
+  backlight card with a runtime Hyprland rule.
   `LogitechPanel.qml`: bar entry and panel.
 - The plugin never speaks HID++ itself; see
   [docs/adr/0001](docs/adr/0001-openlogi-as-the-engine.md).

@@ -5,6 +5,10 @@
       One JSON object: the Blocker (or null), OpenLogi's inventory state and
       the Devices. With --details, each online Device also carries the state
       of the Capabilities the panel shows (Fn lock, backlight, Easy-Switch).
+  openlogi-bridge backlights
+      One JSON object: the Blocker (or null) and the online Devices that have
+      the backlight Capability, each with its current backlight state. This is
+      what the Omarchy OSD shows for the keyboard's backlight keys.
   openlogi-bridge set <device-id> fn-lock on|off
   openlogi-bridge set <device-id> backlight on|off|auto:on|auto:off|level:<n>
       One JSON object: {"ok": true} or {"ok": false, "error": <message>}.
@@ -243,6 +247,38 @@ def snapshot(openlogi, details, solaar):
     return {"blocker": blocker, "inventory": inventory, "devices": devices}
 
 
+def backlights(openlogi, solaar):
+    """The backlight state of every online Device that announces the Capability.
+
+    A Device whose state cannot be read is left out rather than shown with a
+    guessed level; the next read tries it again. The order is OpenLogi's, so
+    the caller can fall back to the first Device.
+    """
+    try:
+        blocker, _, devices = read_devices(openlogi)
+    except OpenLogiMissing:
+        return {"blocker": "missing", "devices": []}
+    if blocker is None and solaar:
+        blocker = "solaar"
+    result = []
+    if blocker is None:
+        for device in devices:
+            if not device["online"] or not device["capabilities"]["backlight"]:
+                continue
+            try:
+                state = read_backlight(openlogi, device, devices)
+            except ValueError:
+                continue
+            result.append({
+                "id": device["id"],
+                "name": device["name"],
+                "online": device["online"],
+                "capabilities": device["capabilities"],
+                "backlight": state,
+            })
+    return {"blocker": blocker, "devices": result}
+
+
 def change_args(device, setting, value):
     """The openlogi command line for one change, or None when the value is outside the vocabulary."""
     if setting == "fn-lock" and value in ("on", "off"):
@@ -288,6 +324,8 @@ def change(openlogi, device_id, setting, value):
 def main(argv):
     if len(argv) >= 1 and argv[0] == "snapshot" and argv[1:] in ([], ["--details"]):
         result = snapshot(run_openlogi, details=argv[1:] == ["--details"], solaar=solaar_running())
+    elif argv == ["backlights"]:
+        result = backlights(run_openlogi, solaar=solaar_running())
     elif len(argv) == 4 and argv[0] == "set":
         try:
             result = change(run_openlogi, argv[1], argv[2], argv[3])
