@@ -9,14 +9,18 @@ import "Model.js" as Model
 // with --details while it is open, so changes made on the keyboard itself
 // (Fn+Esc, the backlight keys) show up. Changes go out one at a time through
 // `openlogi-bridge set`, shown at once and confirmed by the next snapshot.
-// When OpenLogi's backlight card opens (a Hyprland event), the backlight is
-// read with `openlogi-bridge backlights` and shown in the Omarchy OSD instead.
+// When OpenLogi's backlight card opens (a Hyprland event), the backlight of
+// the Devices the last snapshot listed is read with `openlogi-bridge
+// backlights --device <name>` and shown in the Omarchy OSD instead.
 Item {
   id: root
 
   // The panel is open: read the Capability details and read more often.
   property bool detailed: false
   property bool lowBatteryWarnings: true
+  // The shell (bar.shell), so the OSD can be shown in-process. Null in a
+  // context without one; the process fallback then shows it.
+  property var shell: null
   // Translator for notification text; set by the panel.
   property var t: function(key) { return key }
   property var formatNumber: String
@@ -65,8 +69,9 @@ Item {
   property bool _osdForceShow: false
   // A level read was asked for while one was running: read again after it.
   property bool _osdAgain: false
-  // The newest percentage that arrived while `omarchy osd` was still running;
-  // shown when it exits, so a fast run of key presses ends on the last level.
+  // The newest payload that arrived while the fallback `omarchy-shell shell
+  // summon` process was still running; shown when it exits, so a fast run of
+  // key presses ends on the last level.
   property var _osdPending: null
   property bool _ruleAgain: false
 
@@ -134,7 +139,17 @@ Item {
       root._osdAgain = true
       return
     }
-    backlightsProcess.command = [root.bridgePath, "backlights"]
+    // The last snapshot already names the Devices worth reading, so this skips
+    // the bridge's inventory and Solaar checks and reads only those names. A
+    // first opening, or a snapshot with no such Device yet, keeps the full
+    // read.
+    var names = Model.osdDeviceNames(root.snap)
+    var command = [root.bridgePath, "backlights"]
+    for (var i = 0; i < names.length; i++) {
+      command.push("--device")
+      command.push(names[i])
+    }
+    backlightsProcess.command = command
     backlightsProcess.running = true
   }
 
@@ -147,25 +162,42 @@ Item {
     if (decision.device === null) return
     root._osdSeen = Model.osdMemory(parsed.devices)
     root._osdForceShow = false
-    if (decision.changed) root.showOsd(decision.percentage)
+    if (decision.changed) root.showOsd(decision.device.backlight)
   }
 
   // Omarchy's own keyboard-backlight indicator, so the OSD matches the one
-  // the brightness keys show.
-  function showOsd(percentage) {
+  // the brightness keys show. The shell shows it in-process, as its Background
+  // plugin opens the image picker; only when there is no shell or it refuses
+  // does the out-of-process form run, at most one at a time.
+  function showOsd(backlight) {
+    var json = JSON.stringify(Model.osdPayload(backlight, root.formatNumber))
+    if (root.shell && typeof root.shell.summon === "function") {
+      var shown = false
+      try { shown = root.shell.summon("omarchy.osd", json) } catch (error) { shown = false }
+      if (shown) {
+        // The in-process OSD already carries the newest level; a payload still
+        // waiting for the fallback process would only show an older one.
+        root._osdPending = null
+        return
+      }
+    }
+    root.showOsdProcess(json)
+  }
+
+  function showOsdProcess(json) {
     if (osdProcess.running) {
-      root._osdPending = percentage
+      root._osdPending = json
       return
     }
-    osdProcess.command = ["omarchy", "osd", "-i", "keyboard", "-p", String(percentage)]
+    osdProcess.command = ["omarchy-shell", "shell", "summon", "omarchy.osd", json]
     osdProcess.running = true
   }
 
   function showPendingOsd() {
     if (root._osdPending === null) return
-    var percentage = root._osdPending
+    var json = root._osdPending
     root._osdPending = null
-    root.showOsd(percentage)
+    root.showOsdProcess(json)
   }
 
   function onHyprlandEvent(event) {

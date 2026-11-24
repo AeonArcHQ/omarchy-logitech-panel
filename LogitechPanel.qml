@@ -41,6 +41,8 @@ Panel {
     id: logi
     detailed: root.opened
     lowBatteryWarnings: root.setting("lowBatteryWarnings", true)
+    // The shell shows the backlight OSD in-process, without another process.
+    shell: root.bar ? root.bar.shell : null
     t: root.tr
     formatNumber: root.num
   }

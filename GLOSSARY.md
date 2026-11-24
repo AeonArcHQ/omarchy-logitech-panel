@@ -38,7 +38,7 @@ The Channel the Device is talking to right now. Switching away from it moves the
 OpenLogi's own on-screen indicator for the keyboard backlight level, a window of class `openlogi-backlight-osd`. The plugin hides it while it runs and shows the OSD instead.
 
 **OSD**:
-Omarchy's on-screen indicator (`omarchy osd`), the one the brightness and volume keys show. The plugin shows it with the keyboard icon when a backlight key changes the level.
+Omarchy's on-screen indicator (the shell's `omarchy.osd` plugin), the one the brightness and volume keys show. The plugin shows it with the keyboard icon when a backlight key changes the level, with the level as `<level> / <max>` (`0 / <max>` while the backlight is off).
 _Avoid_: Popup, toast, notification
 
 **Bar Battery**:

@@ -338,15 +338,32 @@ TestCase {
     }, extra || {}))
   }
 
-  // `levels` is 8 for OpenLogi's `level=7/7`: the levels count from 0.
-  function test_osd_percentage_follows_the_level_and_is_zero_when_off() {
-    compare(Model.osdPercentage({ on: true, level: 2, levels: 8 }), 28)
-    compare(Model.osdPercentage({ on: true, level: 7, levels: 8 }), 100)
-    compare(Model.osdPercentage({ on: true, level: 0, levels: 8 }), 0)
-    compare(Model.osdPercentage({ on: false, level: 3, levels: 8 }), 0)
-    compare(Model.osdPercentage({ on: true, level: 2, levels: 0 }), 0)
-    compare(Model.osdPercentage({ on: true, level: 2, levels: 1 }), 0)
-    compare(Model.osdPercentage(null), 0)
+  // `levels` is 8 for OpenLogi's `level=7/7`: the levels count from 0. The OSD
+  // bar has one step per level and reads `<level> / <max>`, as OpenLogi's own
+  // card does; off is level 0.
+  function test_osd_payload_shows_the_level_as_a_fraction() {
+    compare(Model.osdPayload({ on: true, level: 2, levels: 8 }), {
+      icon: "keyboard", message: "", value: "2", max: "7", progressText: "2 / 7", duration: "" })
+    compare(Model.osdPayload({ on: true, level: 7, levels: 8 }).value, "7")
+    compare(Model.osdPayload({ on: true, level: 0, levels: 8 }).progressText, "0 / 7")
+    compare(Model.osdPayload({ on: false, level: 3, levels: 8 }), {
+      icon: "keyboard", message: "", value: "0", max: "7", progressText: "0 / 7", duration: "" })
+    // A level outside the range is clamped to a step the bar has.
+    compare(Model.osdPayload({ on: true, level: 9, levels: 8 }).progressText, "7 / 7")
+    compare(Model.osdPayload({ on: true, level: 2, levels: 0 }).progressText, "0 / 0")
+    compare(Model.osdPayload(null), {
+      icon: "keyboard", message: "", value: "0", max: "0", progressText: "0 / 0", duration: "" })
+  }
+
+  // The OSD parses value and max with parseInt, so they stay plain digits;
+  // only the readout goes through the language formatter.
+  function test_osd_payload_formats_only_the_readout() {
+    var format = function(n) { return "«" + n + "»" }
+    compare(Model.osdPayload({ on: true, level: 2, levels: 8 }, format), {
+      icon: "keyboard", message: "", value: "2", max: "7", progressText: "«2» / «7»", duration: "" })
+    var digits = "٠١٢٣٤٥٦٧٨٩"
+    var payload = Model.osdPayload({ on: true, level: 2, levels: 8 }, function(n) { return digits[n] })
+    compare([payload.value, payload.max, payload.progressText], ["2", "7", "٢ / ٧"])
   }
 
   function test_osd_shows_the_device_whose_level_changed() {
@@ -356,7 +373,6 @@ TestCase {
     var decision = Model.osdDevice(previous, [a, b])
     compare(decision.device.name, "MX Keys")
     compare(decision.changed, true)
-    compare(decision.percentage, 57)
     // Nothing changed: the first Device is still the answer, but not a new show.
     previous["MX Keys"] = { on: true, level: 4 }
     decision = Model.osdDevice(previous, [a, b])
@@ -386,8 +402,7 @@ TestCase {
     var first = Model.osdDevice(null, [asleep, noCapability, lightDevice("MX Keys Mini", 1, 8, true)])
     compare(first.device.name, "MX Keys Mini")
     compare(first.changed, true)
-    compare(first.percentage, 14)
-    compare(Model.osdDevice(null, [asleep]), { device: null, percentage: 0, changed: false })
+    compare(Model.osdDevice(null, [asleep]), { device: null, changed: false })
   }
 
   function test_osd_memory_follows_the_name_and_the_on_state() {
@@ -395,7 +410,7 @@ TestCase {
     compare(memory, { "MX Keys Mini": { on: false, level: 3 } })
     var decision = Model.osdDevice(memory, [lightDevice("MX Keys Mini", 3, 8, true)])
     compare(decision.changed, true)
-    compare(decision.percentage, 42)
+    compare(Model.osdPayload(decision.device.backlight).value, "3")
   }
 
   function test_parse_backlights_matches_the_bridge_answer_and_rejects_garbage() {
@@ -405,8 +420,41 @@ TestCase {
         backlight: { on: true, level: 2, levels: 8 } }, { id: "x" }] })
     var parsed = Model.parseBacklights(text)
     compare(parsed.devices.length, 1)
-    compare(Model.osdDevice(null, parsed.devices).percentage, 28)
+    compare(Model.osdPayload(Model.osdDevice(null, parsed.devices).device.backlight).value, "2")
     compare(Model.parseBacklights("not json"), null)
     compare(Model.parseBacklights(JSON.stringify({ devices: [] })).blocker, null)
+  }
+
+  // The names the OSD read asks the bridge for, from the last snapshot: only
+  // online Devices with the backlight Capability, and none another online
+  // Device's name also matches (the bridge's ambiguous_name rule).
+  function test_osd_names_pick_the_online_backlight_devices() {
+    var snap = snapOf([
+      lightDevice("MX Keys Mini", 2, 8, true),
+      lightDevice("Asleep", 2, 8, true, { online: false }),
+      lightDevice("Mouse", 2, 8, true, { capabilities: { backlight: false } })
+    ])
+    compare(Model.osdDeviceNames(snap), ["MX Keys Mini"])
+    compare(Model.osdDeviceNames(null), [])
+    compare(Model.osdDeviceNames(snapOf([])), [])
+  }
+
+  function test_osd_names_skip_a_name_two_listed_devices_share() {
+    // Two listed Devices with the same name: `openlogi backlight --device`
+    // could hit either, so that name is not passed. The unambiguous third
+    // Device is still read.
+    var snap = snapOf([
+      lightDevice("MX Keys", 2, 8, true),
+      lightDevice("MX Keys", 3, 8, true, { id: "second" }),
+      lightDevice("MX Keys Mini", 4, 8, true)
+    ])
+    compare(Model.osdDeviceNames(snap), ["MX Keys Mini"])
+    // The rule is the bridge's: a name another online Device's name contains
+    // is ambiguous, not the other way round. Only "MX Keys" matches both.
+    var prefix = snapOf([lightDevice("MX Keys Mini", 2, 8, true), lightDevice("MX Keys", 2, 8, true)])
+    compare(Model.osdDeviceNames(prefix), ["MX Keys Mini"])
+    compare(Model.osdDeviceNames(snapOf([
+      lightDevice("MX Keys Mini", 2, 8, true), lightDevice("MX Mechanical", 2, 8, true)])),
+      ["MX Keys Mini", "MX Mechanical"])
   }
 }

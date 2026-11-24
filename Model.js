@@ -284,7 +284,7 @@ function parseBacklights(text) {
 }
 
 // The Devices the OSD may show: online and announcing the backlight
-// Capability, with a state this code can turn into a percentage. The bridge
+// Capability, with a state this code can turn into a level. The bridge
 // already filters for the Capability and drops unreadable states; checking
 // again keeps a malformed answer from reaching the OSD.
 function osdDevices(devices) {
@@ -302,18 +302,65 @@ function osdDevices(devices) {
   return result
 }
 
-// The value Omarchy's keyboard-backlight OSD takes: the level as a percentage
-// of the highest one, or 0 while the backlight is off. `levels` counts the
-// levels from 0 (openlogi-bridge adds one to OpenLogi's highest), so the
-// highest is `levels - 1`, as in the panel's slider. Omarchy's own keyboard
-// backlight divides with whole numbers, so this floors too.
-function osdPercentage(backlight) {
+// The level the OSD shows, or 0 while the backlight is off. `levels` counts
+// the levels from 0 (openlogi-bridge adds one to OpenLogi's highest), so the
+// highest is `levels - 1`, as in the panel's slider. A level outside that
+// range is clamped rather than shown as a step the bar does not have.
+function osdLevel(backlight) {
   if (!backlight || backlight.on !== true) return 0
   if (typeof backlight.level !== "number" || typeof backlight.levels !== "number") return 0
-  var highest = backlight.levels - 1
+  var highest = Math.floor(backlight.levels) - 1
   if (highest <= 0 || backlight.level < 0) return 0
-  var percentage = Math.floor(backlight.level * 100 / highest)
-  return Math.max(0, Math.min(100, percentage))
+  return Math.max(0, Math.min(highest, Math.floor(backlight.level)))
+}
+
+// The payload Omarchy's OSD plugin takes for the keyboard backlight
+// (`/usr/share/omarchy/shell/plugins/osd/Osd.qml`): `value` of `max` fills the
+// bar, `progressText` is the readout, and `message` must be empty for the bar
+// to show. `value` and `max` stay plain digits because the OSD parses them
+// with parseInt; only `progressText` goes through `formatNumber`, so the
+// readout follows the language while the bar still fills. A duration of ""
+// keeps the OSD's own default.
+function osdPayload(backlight, formatNumber) {
+  var format = formatNumber || String
+  var highest = backlight && typeof backlight.levels === "number"
+    ? Math.max(0, Math.floor(backlight.levels) - 1) : 0
+  var level = osdLevel(backlight)
+  return {
+    icon: "keyboard",
+    message: "",
+    value: String(level),
+    max: String(highest),
+    progressText: format(level) + " / " + format(highest),
+    duration: ""
+  }
+}
+
+// The names `openlogi-bridge backlights --device <name>` may read, taken from
+// the last snapshot so the OSD read skips the inventory and Solaar checks:
+// online Devices that announce the backlight Capability. A name another
+// online Device's name also matches is left out, the same rule
+// `ambiguous_name` applies in the bridge; with no such name the caller does
+// the full read instead.
+function osdDeviceNames(snap) {
+  var names = []
+  if (!snap || typeof snap.devices.length !== "number") return names
+  for (var i = 0; i < snap.devices.length; i++) {
+    var device = snap.devices[i]
+    if (!device || device.online !== true) continue
+    if (!device.capabilities || device.capabilities.backlight !== true) continue
+    var name = String(device.name || "").trim()
+    if (name === "") continue
+    var ambiguous = false
+    for (var j = 0; j < snap.devices.length && !ambiguous; j++) {
+      if (i === j) continue
+      var other = snap.devices[j]
+      if (!other || other.online !== true) continue
+      if (String(other.name || "").trim().toLowerCase().indexOf(name.toLowerCase()) >= 0) ambiguous = true
+    }
+    if (!ambiguous) names.push(device.name)
+  }
+  return names
 }
 
 // What the last read saw, keyed by Device name because ids change on
@@ -335,7 +382,7 @@ function osdMemory(devices) {
 // read, so the first Device is the only answer.
 function osdDevice(previous, devices, forceShow) {
   var eligible = osdDevices(devices)
-  if (eligible.length === 0) return { device: null, percentage: 0, changed: false }
+  if (eligible.length === 0) return { device: null, changed: false }
   var chosen = eligible[0]
   var changed = previous === null || previous === undefined || forceShow === true
   if (previous !== null && previous !== undefined) {
@@ -349,7 +396,7 @@ function osdDevice(previous, devices, forceShow) {
       }
     }
   }
-  return { device: chosen, percentage: osdPercentage(chosen.backlight), changed: changed }
+  return { device: chosen, changed: changed }
 }
 
 // The bridge's answer to a change: "" when it landed, otherwise the text to

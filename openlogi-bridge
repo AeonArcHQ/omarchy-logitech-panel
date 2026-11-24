@@ -5,10 +5,13 @@
       One JSON object: the Blocker (or null), OpenLogi's inventory state and
       the Devices. With --details, each online Device also carries the state
       of the Capabilities the panel shows (Fn lock, backlight, Easy-Switch).
-  openlogi-bridge backlights
+  openlogi-bridge backlights [--device <name>]...
       One JSON object: the Blocker (or null) and the online Devices that have
       the backlight Capability, each with its current backlight state. This is
-      what the Omarchy OSD shows for the keyboard's backlight keys.
+      what the Omarchy OSD shows for the keyboard's backlight keys. With
+      --device (repeatable), only those names are read, without the inventory
+      and Solaar checks, because the caller's last snapshot already picked
+      them.
   openlogi-bridge set <device-id> fn-lock on|off
   openlogi-bridge set <device-id> backlight on|off|auto:on|auto:off|level:<n>
       One JSON object: {"ok": true} or {"ok": false, "error": <message>}.
@@ -211,7 +214,11 @@ def ambiguous_name(device, devices):
 def read_backlight(openlogi, device, devices):
     if ambiguous_name(device, devices):
         raise ValueError("ambiguous-name")
-    code, out, err = openlogi(["backlight", "--device", device["name"], "status"])
+    return read_backlight_name(openlogi, device["name"])
+
+
+def read_backlight_name(openlogi, name):
+    code, out, err = openlogi(["backlight", "--device", name, "status"])
     parsed = parse_backlight(out) if code == 0 else None
     if parsed is None:
         raise ValueError(error_line(err or out))
@@ -247,13 +254,18 @@ def snapshot(openlogi, details, solaar):
     return {"blocker": blocker, "inventory": inventory, "devices": devices}
 
 
-def backlights(openlogi, solaar):
+def backlights(openlogi, solaar, names=None):
     """The backlight state of every online Device that announces the Capability.
 
+    With `names`, only those Devices are read: the caller's snapshot already
+    chose them, so there is no inventory to list and no Solaar check to make.
     A Device whose state cannot be read is left out rather than shown with a
-    guessed level; the next read tries it again. The order is OpenLogi's, so
-    the caller can fall back to the first Device.
+    guessed level; the next read tries it again. Named reads keep the caller's
+    order; the full read keeps OpenLogi's, so the caller can fall back to the
+    first Device.
     """
+    if names is not None:
+        return named_backlights(openlogi, names)
     try:
         blocker, _, devices = read_devices(openlogi)
     except OpenLogiMissing:
@@ -277,6 +289,52 @@ def backlights(openlogi, solaar):
                 "backlight": state,
             })
     return {"blocker": blocker, "devices": result}
+
+
+def named_backlights(openlogi, names):
+    """The state of the named Devices: no inventory, no Solaar, no ambiguity check.
+
+    The caller already applied the `ambiguous_name` rule to these names.
+    """
+    result = []
+    seen = set()
+    try:
+        for raw in names[:MAX_DEVICES]:
+            name = bounded(raw, MAX_NAME)
+            if not name.strip() or name in seen:
+                continue
+            seen.add(name)
+            try:
+                state = read_backlight_name(openlogi, name)
+            except ValueError:
+                continue
+            result.append({
+                "id": "",
+                "name": name,
+                "online": True,
+                "capabilities": {"backlight": True, "fn_lock": False, "easy_switch": False},
+                "backlight": state,
+            })
+    except OpenLogiMissing:
+        return {"blocker": "missing", "devices": []}
+    return {"blocker": None, "devices": result}
+
+
+def parse_backlights_args(args):
+    """Names from the repeatable --device option, or None for the full read.
+
+    False means the arguments are malformed.
+    """
+    if not args:
+        return None
+    if len(args) % 2:
+        return False
+    names = []
+    for index in range(0, len(args), 2):
+        if args[index] != "--device" or not args[index + 1].strip():
+            return False
+        names.append(args[index + 1])
+    return names
 
 
 def change_args(device, setting, value):
@@ -324,8 +382,15 @@ def change(openlogi, device_id, setting, value):
 def main(argv):
     if len(argv) >= 1 and argv[0] == "snapshot" and argv[1:] in ([], ["--details"]):
         result = snapshot(run_openlogi, details=argv[1:] == ["--details"], solaar=solaar_running())
-    elif argv == ["backlights"]:
-        result = backlights(run_openlogi, solaar=solaar_running())
+    elif argv[:1] == ["backlights"]:
+        names = parse_backlights_args(argv[1:])
+        if names is False:
+            print(__doc__.strip(), file=sys.stderr)
+            return 2
+        if names is None:
+            result = backlights(run_openlogi, solaar=solaar_running())
+        else:
+            result = backlights(run_openlogi, solaar=False, names=names)
     elif len(argv) == 4 and argv[0] == "set":
         try:
             result = change(run_openlogi, argv[1], argv[2], argv[3])

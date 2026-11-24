@@ -233,6 +233,45 @@ class BacklightsTest(unittest.TestCase):
         printed = json.loads(out.getvalue())
         self.assertEqual(printed["devices"][0]["name"], "MX Keys Mini")
 
+    def test_named_devices_are_read_without_the_inventory_or_solaar_checks(self):
+        fake = healthy()
+        with mock.patch.object(bridge, "solaar_running", side_effect=AssertionError("Solaar checked")), \
+                contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(bridge, "run_openlogi", fake):
+            self.assertEqual(bridge.main(["backlights", "--device", "MX Keys Mini"]), 0)
+        printed = json.loads(out.getvalue())
+        self.assertIsNone(printed["blocker"])
+        self.assertEqual([d["name"] for d in printed["devices"]], ["MX Keys Mini"])
+        self.assertEqual(printed["devices"][0]["backlight"]["level"], 2)
+        self.assertTrue(printed["devices"][0]["online"])
+        self.assertTrue(printed["devices"][0]["capabilities"]["backlight"])
+        # Only the status read ran: no `api devices`, no `pgrep solaar`.
+        self.assertEqual(fake.calls, [["backlight", "--device", "MX Keys Mini", "status"]])
+
+    def test_named_devices_keep_the_caller_order_and_skip_unreadable_or_repeated_names(self):
+        fake = healthy(**{
+            "backlight --device Gone status": (1, "", "Error: no matching online backlight device\n"),
+            "backlight --device MX Mechanical status": (0, BACKLIGHT_AUTO, ""),
+        })
+        result = bridge.backlights(fake, solaar=False,
+                                   names=["MX Keys Mini", "Gone", "MX Keys Mini", "MX Mechanical"])
+        self.assertEqual([d["name"] for d in result["devices"]], ["MX Keys Mini", "MX Mechanical"])
+        self.assertEqual([call[2] for call in fake.calls if call[0] == "backlight"],
+                         ["MX Keys Mini", "Gone", "MX Mechanical"])
+
+    def test_named_devices_report_missing_openlogi(self):
+        def missing(args):
+            raise bridge.OpenLogiMissing()
+        self.assertEqual(bridge.backlights(missing, solaar=False, names=["MX Keys Mini"]),
+                         {"blocker": "missing", "devices": []})
+
+    def test_a_malformed_device_list_is_rejected_before_openlogi(self):
+        fake = healthy()
+        with mock.patch.object(bridge, "run_openlogi", fake), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(bridge.main(["backlights", "--device"]), 2)
+            self.assertEqual(bridge.main(["backlights", "--nope", "MX Keys Mini"]), 2)
+        self.assertEqual(fake.calls, [])
+
 
 class ChangeTest(unittest.TestCase):
     def test_fn_lock_is_set_and_saved(self):
