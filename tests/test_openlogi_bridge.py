@@ -3,6 +3,8 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -327,6 +329,152 @@ class ChangeTest(unittest.TestCase):
         failing = healthy(**{"backlight --device MX Keys Mini": (1, "", "Error: the keyboard did not answer\n")})
         self.assertEqual(bridge.change(failing, KEYBOARD_ID, "backlight", "on"),
                          {"ok": False, "error": "the keyboard did not answer"})
+
+
+# The unsolicited long report captured in issue #4 when the owner stepped the
+# backlight: 11 ff 0b 00 08 LL 04 00 ... (level 5 here).
+BACKLIGHT_NOTIFICATION = bytes.fromhex("11ff0b0008050400") + bytes(12)
+
+
+class ReportTest(unittest.TestCase):
+    def test_the_captured_backlight_notification_parses(self):
+        self.assertEqual(bridge.parse_report(BACKLIGHT_NOTIFICATION), {
+            "device": 0xFF, "feature": 0x0B, "function": 0,
+            "payload": [8, 5, 4, 0] + [0] * 12})
+
+    def test_a_short_report_prints_nothing(self):
+        self.assertIsNone(bridge.parse_report(bytes.fromhex("10ff0b00") + bytes(3)))
+
+    def test_a_keyboard_report_containing_0x11_prints_nothing(self):
+        # A keyboard input report shares the node; its payload byte 0x11 must
+        # not be mistaken for the start of a HID++ notification.
+        self.assertIsNone(bridge.parse_report(bytes.fromhex("0100001100000000")))
+
+    def test_an_answer_with_a_non_zero_software_id_prints_nothing(self):
+        answer = bytearray(BACKLIGHT_NOTIFICATION)
+        answer[3] = 0x12  # function 1, software id 2
+        self.assertIsNone(bridge.parse_report(bytes(answer)))
+
+    def test_a_truncated_or_foreign_report_prints_nothing(self):
+        self.assertIsNone(bridge.parse_report(BACKLIGHT_NOTIFICATION[:10]))
+        self.assertIsNone(bridge.parse_report(bytes([0x12]) + BACKLIGHT_NOTIFICATION[1:]))
+        self.assertIsNone(bridge.parse_report("not bytes"))
+
+    def test_the_line_names_the_source_feature_function_and_payload(self):
+        line = bridge.notification_line({"identity": "e4:5f:01:00:00:00"}, BACKLIGHT_NOTIFICATION)
+        self.assertEqual(line, {
+            "source": "e4:5f:01:00:00:00:255", "feature": 11, "function": 0,
+            "payload": [8, 5, 4, 0] + [0] * 12})
+        self.assertIsNone(bridge.notification_line({"identity": "x"}, bytes(20)))
+
+
+class FindNodesTest(unittest.TestCase):
+    def write_node(self, root, sysfs, dev, name, vendor="046D", uniq="", hid_name="MX Keys Mini", make_dev=True):
+        device = root / sysfs / name / "device"
+        device.mkdir(parents=True)
+        (device / "uevent").write_text(
+            "DRIVER=hid-generic\nHID_ID=0005:0000%s:0000B369\nHID_NAME=%s\nHID_UNIQ=%s\n"
+            % (vendor, hid_name, uniq))
+        if make_dev:
+            (root / dev).mkdir(parents=True, exist_ok=True)
+            (root / dev / name).write_bytes(b"")
+
+    def test_a_logitech_node_is_found_by_vendor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.write_node(root, "sys", "dev", "hidraw6", uniq="e4:5f:01")
+            nodes = bridge.find_nodes(str(root / "sys"), str(root / "dev"))
+            self.assertEqual(nodes, [
+                {"path": str(root / "dev" / "hidraw6"), "identity": "e4:5f:01", "name": "MX Keys Mini"}])
+
+    def test_other_vendors_and_nodes_without_a_dev_file_are_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.write_node(root, "sys", "dev", "hidraw6", vendor="046E")
+            self.write_node(root, "sys", "dev", "hidraw7", make_dev=False)
+            self.assertEqual(bridge.find_nodes(str(root / "sys"), str(root / "dev")), [])
+
+    def test_the_name_is_the_identity_when_the_unique_id_is_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.write_node(root, "sys", "dev", "hidraw6", uniq="")
+            nodes = bridge.find_nodes(str(root / "sys"), str(root / "dev"))
+            self.assertEqual(nodes[0]["identity"], "MX Keys Mini")
+
+    def test_a_missing_sysfs_root_is_not_an_error(self):
+        self.assertEqual(bridge.find_nodes("/nonexistent/hidraw", "/nonexistent/dev"), [])
+
+    def test_nodes_open_read_only(self):
+        with mock.patch.object(bridge.os, "open", return_value=7) as opened:
+            self.assertEqual(bridge.open_readonly("/dev/hidraw6"), 7)
+        opened.assert_called_once_with("/dev/hidraw6", os.O_RDONLY)
+        with mock.patch.object(bridge.os, "open", side_effect=PermissionError):
+            self.assertIsNone(bridge.open_readonly("/dev/hidraw6"))
+
+
+class WatchTest(unittest.TestCase):
+    def test_watch_exits_quietly_when_no_node_is_readable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = io.StringIO()
+            bridge.watch(sysfs_root=tmp + "/sys", dev_root=tmp + "/dev",
+                         out=out, scan_interval=0, idle_rescans=2)
+            self.assertEqual(out.getvalue(), "")
+
+    def test_watch_reads_a_notification_from_a_fake_node(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            FindNodesTest().write_node(root, "sys", "dev", "hidraw6", uniq="e4:5f:01")
+            (root / "dev" / "hidraw6").write_bytes(BACKLIGHT_NOTIFICATION)
+            out = io.StringIO()
+            nodes = bridge.find_nodes(str(root / "sys"), str(root / "dev"))
+            # The regular file is always ready, and after it reaches EOF the
+            # node is treated as gone; the second scan finds nothing and the
+            # listener exits instead of reopening it forever.
+            with mock.patch.object(bridge, "find_nodes", side_effect=[nodes, []]):
+                bridge.watch(sysfs_root=str(root / "sys"), dev_root=str(root / "dev"),
+                             out=out, scan_interval=0.01, idle_rescans=1)
+            self.assertEqual(json.loads(out.getvalue().splitlines()[0])["payload"][1], 5)
+
+    def test_an_empty_scan_waits_before_the_next_one(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bridge.time, "sleep") as sleeper:
+            bridge.watch(sysfs_root=tmp + "/sys", dev_root=tmp + "/dev",
+                         out=io.StringIO(), scan_interval=5, idle_rescans=2)
+        sleeper.assert_called_once_with(5)
+
+    def test_a_keyboard_report_does_not_desync_the_next_notification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            FindNodesTest().write_node(root, "sys", "dev", "hidraw6", uniq="e4:5f:01")
+            nodes = bridge.find_nodes(str(root / "sys"), str(root / "dev"))
+            out = io.StringIO()
+            keyboard = bytes.fromhex("0100001100000000")
+            with mock.patch.object(bridge, "find_nodes", side_effect=[nodes, []]), \
+                    mock.patch.object(bridge, "open_readonly", return_value=5), \
+                    mock.patch.object(bridge, "_close_node"), \
+                    mock.patch.object(bridge.select, "select", return_value=([5], [], [])), \
+                    mock.patch.object(bridge.os, "read",
+                                      side_effect=[keyboard, BACKLIGHT_NOTIFICATION, OSError()]):
+                bridge.watch(sysfs_root=str(root / "sys"), dev_root=str(root / "dev"),
+                             out=out, scan_interval=0.01, idle_rescans=1)
+            lines = out.getvalue().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(json.loads(lines[0])["payload"][1], 5)
+
+    def test_the_watch_options_are_parsed_and_malformed_ones_refused(self):
+        self.assertEqual(bridge.parse_watch_args([]), {"sysfs_root": bridge.SYSFS_HIDRAW, "dev_root": bridge.DEV_ROOT})
+        self.assertEqual(bridge.parse_watch_args(["--sysfs", "/s", "--dev", "/d"]),
+                         {"sysfs_root": "/s", "dev_root": "/d"})
+        self.assertIsNone(bridge.parse_watch_args(["--sysfs"]))
+        self.assertIsNone(bridge.parse_watch_args(["--nope", "/s"]))
+
+    def test_the_main_command_dispatches_watch_with_the_roots(self):
+        with mock.patch.object(bridge, "watch") as watcher:
+            self.assertEqual(bridge.main(["watch", "--sysfs", "/s", "--dev", "/d"]), 0)
+        watcher.assert_called_once_with(sysfs_root="/s", dev_root="/d")
+
+    def test_a_malformed_watch_command_writes_no_json_and_exits_two(self):
+        with mock.patch.object(bridge, "watch"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(bridge.main(["watch", "--sysfs"]), 2)
 
 
 if __name__ == "__main__":

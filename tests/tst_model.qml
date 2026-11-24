@@ -439,6 +439,102 @@ TestCase {
     compare(Model.osdDeviceNames(snapOf([])), [])
   }
 
+  // One line from `openlogi-bridge watch`, as Service hands it to the rules.
+  function notification(source, feature, payload, at, fn) {
+    return {
+      source: source || "e4:5f:01:00:00:00:255", feature: feature === undefined ? 11 : feature,
+      function: fn === undefined ? 0 : fn, payload: payload || [8, 2, 4, 0], at: at === undefined ? 1000 : at
+    }
+  }
+
+  function test_a_notification_is_learned_from_the_newest_matching_one() {
+    var notes = [
+      notification("bt", 11, [8, 2], 100),
+      notification("bt", 11, [8, 3], 200),
+      notification("bt", 11, [8, 3], 300, 1)
+    ]
+    compare(Model.learnBacklight(notes, { on: true, level: 3, levels: 8 }),
+      { source: "bt", feature: 11, levels: 8, at: 200 })
+    // Off is level 0, and learning still marks the pair.
+    compare(Model.learnBacklight([notification("bt", 11, [8, 0], 400)], { on: false, level: 0, levels: 8 }),
+      { source: "bt", feature: 11, levels: 8, at: 400 })
+  }
+
+  function test_learning_needs_the_same_levels_and_level_and_a_notification() {
+    var notes = [
+      notification("bt", 11, [7, 3], 100),
+      notification("bt", 11, [8, 2], 200),
+      notification("bt", 11, [8, 3], 300, 1)
+    ]
+    compare(Model.learnBacklight(notes, { on: true, level: 3, levels: 8 }), null)
+    // The older notification did match its own levels and level.
+    compare(Model.learnBacklight(notes, { on: true, level: 3, levels: 7 }),
+      { source: "bt", feature: 11, levels: 7, at: 100 })
+    compare(Model.learnBacklight(notes, null), null)
+    compare(Model.learnBacklight(notes, { level: 3, levels: 0 }), null)
+  }
+
+  function test_a_later_learned_notification_shows_the_level_at_once() {
+    var learned = { source: "bt", feature: 11, levels: 8, at: 200 }
+    var now = Model.notificationBacklight(learned, notification("bt", 11, [8, 5], 300))
+    compare(now, { on: true, level: 5, levels: 8 })
+    compare(Model.osdPayload(now).progressText, "5 / 7")
+    compare(Model.notificationBacklight(learned, notification("bt", 11, [8, 0], 300)),
+      { on: false, level: 0, levels: 8 })
+    compare(Model.osdPayload(Model.notificationBacklight(learned, notification("bt", 11, [8, 0], 300))).progressText,
+      "0 / 7")
+  }
+
+  function test_a_learned_notification_is_ignored_when_it_does_not_match_or_is_older() {
+    var learned = { source: "bt", feature: 11, levels: 8, at: 200 }
+    // The same press that taught the pair is not shown twice.
+    compare(Model.notificationBacklight(learned, notification("bt", 11, [8, 5], 200)), null)
+    compare(Model.notificationBacklight(learned, notification("other", 11, [8, 5], 300)), null)
+    compare(Model.notificationBacklight(learned, notification("bt", 12, [8, 5], 300)), null)
+    compare(Model.notificationBacklight(learned, notification("bt", 11, [7, 5], 300)), null)
+    compare(Model.notificationBacklight(learned, notification("bt", 11, [8, 5], 300, 1)), null)
+    compare(Model.notificationBacklight(null, notification("bt", 11, [8, 5], 300)), null)
+    // A level past the learned steps is clamped to the last one the bar has.
+    compare(Model.notificationBacklight(learned, notification("bt", 11, [8, 99], 300)).level, 7)
+  }
+
+  function test_kept_notifications_expire_after_the_window() {
+    var notes = Model.addNotification([], notification("bt", 11, [8, 2]), 1000)
+    notes = Model.addNotification(notes, notification("bt", 11, [8, 3], 2000), 2000)
+    compare(notes.map(function(n) { return n.at }), [1000, 2000])
+    compare(Model.keepNotifications(notes, 3000).map(function(n) { return n.at }), [2000])
+    compare(Model.keepNotifications(notes, 4000).length, 0)
+  }
+
+  function test_the_card_opening_skips_its_read_only_for_a_recent_learned_pair() {
+    var learned = { source: "bt", feature: 11, levels: 8, at: 1000 }
+    var notes = [notification("bt", 11, [8, 4], 2000)]
+    compare(Model.hasRecentNotification(notes, learned, 2500), true)
+    compare(Model.hasRecentNotification(notes, learned, 4000), false)
+    compare(Model.hasRecentNotification(notes, null, 2500), false)
+    compare(Model.hasRecentNotification([notification("bt", 12, [8, 4], 2000)], learned, 2500), false)
+    compare(Model.hasRecentNotification([notification("bt", 11, [7, 4], 2000)], learned, 2500), false)
+    // A newer note from the pair with another level count makes the read win.
+    compare(Model.hasRecentNotification([
+      notification("bt", 11, [8, 4], 2000), notification("bt", 11, [7, 4], 2200)], learned, 2500), false)
+  }
+
+  function test_listener_lines_are_typed_and_rejected_when_malformed() {
+    var line = JSON.stringify({
+      source: "e4:5f:01:00:00:00:255", feature: 11, function: 0,
+      payload: [8, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    })
+    compare(Model.parseNotification(line), {
+      source: "e4:5f:01:00:00:00:255", feature: 11, function: 0,
+      payload: [8, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    })
+    compare(Model.parseNotification("not json"), null)
+    compare(Model.parseNotification(JSON.stringify({ source: "", feature: 11, function: 0, payload: [8, 5] })), null)
+    compare(Model.parseNotification(JSON.stringify({ source: "x", feature: 11, function: 0, payload: [8] })), null)
+    compare(Model.parseNotification(JSON.stringify({ source: "x", feature: 11, function: 0, payload: [8, 300] })), null)
+    compare(Model.parseNotification(JSON.stringify({ source: "x", feature: "11", function: 0, payload: [8, 5] })), null)
+  }
+
   function test_osd_names_skip_a_name_two_listed_devices_share() {
     // Two listed Devices with the same name: `openlogi backlight --device`
     // could hit either, so that name is not passed. The unambiguous third

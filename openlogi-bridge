@@ -12,21 +12,31 @@
       --device (repeatable), only those names are read, without the inventory
       and Solaar checks, because the caller's last snapshot already picked
       them.
+  openlogi-bridge watch [--sysfs <dir>] [--dev <dir>]
+      Long-running: listens read-only on the Logitech hidraw nodes and prints
+      one JSON line for every HID++ notification (a long report whose
+      low software-id nibble is 0). Short reports and answers print nothing.
+      The sysfs root and /dev are parameters so a test can use a fake tree.
   openlogi-bridge set <device-id> fn-lock on|off
   openlogi-bridge set <device-id> backlight on|off|auto:on|auto:off|level:<n>
       One JSON object: {"ok": true} or {"ok": false, "error": <message>}.
 
-The bridge never speaks HID++ itself (docs/adr/0001): every read and change
-goes through the `openlogi` command and its running Agent. OpenLogi's output
-is treated as untrusted: fields are typed and bounded before the shell sees
+The bridge never sends HID++ requests and never writes to a hidraw node
+(docs/adr/0001, amended by docs/adr/0002): every read and change that needs a
+request goes through the `openlogi` command and its running Agent. The
+listener above only reads unsolicited notifications. OpenLogi's output is
+treated as untrusted: fields are typed and bounded before the shell sees
 them, and values sent back to OpenLogi come only from a fixed vocabulary.
 """
 
 import json
+import os
 import re
+import select
 import shutil
 import subprocess
 import sys
+import time
 
 TIMEOUT = 10
 # What run_openlogi reports when openlogi does not answer in time.
@@ -44,6 +54,18 @@ BATTERY_STATES = ("discharging", "charging", "full", "unknown")
 CAPABILITIES = ("backlight", "fn_lock", "easy_switch")
 BACKLIGHT_ACTIONS = {"on": ["on"], "off": ["off"], "auto:on": ["auto", "on"], "auto:off": ["auto", "off"]}
 MAX_BACKLIGHT_LEVEL = 31
+# The HID++ 2.0 long report: report id 0x11, device index, feature index,
+# function (high nibble) and software id (low nibble), then 16 payload bytes.
+HIDPP_LONG_REPORT = 0x11
+HIDPP_LONG_LENGTH = 20
+LOGITECH_VENDOR = 0x046D
+SYSFS_HIDRAW = "/sys/class/hidraw"
+DEV_ROOT = "/dev"
+WATCH_RESCAN = 5.0
+# A keyboard that sleeps or reconnects can lose its node for a while; after
+# this many rescans with no readable node the listener exits quietly instead
+# of spinning forever. Service starts it again after a delay.
+WATCH_IDLE_RESCANS = 24
 
 
 class OpenLogiMissing(Exception):
@@ -379,6 +401,194 @@ def change(openlogi, device_id, setting, value):
     return {"ok": False, "error": error_line(err or out)}
 
 
+def parse_report(data):
+    """One HID++ notification, or None for anything else.
+
+    A report is a notification when it is a long report (0x11) and the low
+    nibble of byte 3, the software id, is 0. Answers carry a non-zero
+    software id and short reports (0x10) cannot carry a payload, so both are
+    ignored.
+    """
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return None
+    data = bytes(data)
+    if len(data) < HIDPP_LONG_LENGTH or data[0] != HIDPP_LONG_REPORT:
+        return None
+    if data[3] & 0x0F:
+        return None
+    return {
+        "device": data[1],
+        "feature": data[2],
+        "function": data[3] >> 4,
+        "payload": list(data[4:HIDPP_LONG_LENGTH]),
+    }
+
+
+def uevent(path):
+    """The KEY=VALUE lines under a hidraw device's uevent, as a dict."""
+    values = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                key, separator, value = line.rstrip("\n").partition("=")
+                if separator:
+                    values[key] = value
+    except OSError:
+        return None
+    return values
+
+
+def hid_id_vendor(raw):
+    """The vendor of a sysfs HID_ID (BUS:VENDOR:PRODUCT), or None."""
+    parts = str(raw or "").split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        return int(parts[1], 16)
+    except ValueError:
+        return None
+
+
+def find_nodes(sysfs_root=SYSFS_HIDRAW, dev_root=DEV_ROOT):
+    """The Logitech hidraw nodes in sysfs that have a node under /dev."""
+    try:
+        names = sorted(os.listdir(sysfs_root))
+    except OSError:
+        return []
+    nodes = []
+    for name in names:
+        values = uevent(os.path.join(sysfs_root, name, "device", "uevent"))
+        if values is None or hid_id_vendor(values.get("HID_ID")) != LOGITECH_VENDOR:
+            continue
+        path = os.path.join(dev_root, name)
+        if not os.path.exists(path):
+            continue
+        # HID_UNIQ is the Bluetooth address on the direct Bluetooth case; a
+        # receiver or a node without it falls back to the name. The device
+        # index in the report keeps two devices behind one identity apart.
+        identity = bounded(values.get("HID_UNIQ"), MAX_ID).strip()
+        if not identity:
+            identity = bounded(values.get("HID_NAME"), MAX_NAME).strip()
+        if not identity:
+            identity = name
+        nodes.append({"path": path, "identity": identity, "name": bounded(values.get("HID_NAME"), MAX_NAME)})
+    return nodes
+
+
+def open_readonly(path):
+    """Opens a hidraw node for reading only; never for writing."""
+    try:
+        return os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+
+
+def notification_line(node, report):
+    """The JSON object for one notification, or None."""
+    parsed = parse_report(report)
+    if parsed is None:
+        return None
+    parsed["source"] = "%s:%d" % (node["identity"], parsed.pop("device"))
+    return parsed
+
+
+def watch(sysfs_root=SYSFS_HIDRAW, dev_root=DEV_ROOT, out=None,
+          scan_interval=WATCH_RESCAN, idle_rescans=WATCH_IDLE_RESCANS):
+    """Listens read-only on the Logitech hidraw nodes and prints notification lines.
+
+    Rescans every `scan_interval` seconds and after a node errors or
+    disappears, so a reconnect that renumbers the nodes is picked up. When no
+    node can be opened for `idle_rescans` scans in a row it returns quietly:
+    the caller restarts it, and the card-opening fallback keeps working.
+    """
+    output = out if out is not None else sys.stdout
+    opened = {}
+    idle = 0
+    try:
+        while True:
+            nodes = find_nodes(sysfs_root, dev_root)
+            wanted = {node["path"]: node for node in nodes}
+            for path in list(opened):
+                if path not in wanted:
+                    _close_node(opened.pop(path))
+            for path, node in wanted.items():
+                if path in opened:
+                    # Refresh the identity in case sysfs changed under us.
+                    opened[path]["node"] = node
+                    continue
+                fd = open_readonly(path)
+                if fd is not None:
+                    opened[path] = {"fd": fd, "node": node}
+            idle = 0 if opened else idle + 1
+            if idle >= idle_rescans:
+                return
+
+            if not opened:
+                # No node to wait on: still rescan every few seconds, not in
+                # a tight loop that would spawn a process every restart.
+                time.sleep(max(0.0, scan_interval))
+                continue
+
+            deadline = time.monotonic() + max(0.0, scan_interval)
+            while opened:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    ready, _, _ = select.select([item["fd"] for item in opened.values()], [], [], min(remaining, 0.5))
+                except OSError:
+                    break
+                if not ready:
+                    continue
+                failed = False
+                for fd in ready:
+                    path = next((p for p, item in opened.items() if item["fd"] == fd), None)
+                    if path is None:
+                        continue
+                    item = opened[path]
+                    try:
+                        data = os.read(fd, 4096)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        _close_node(opened.pop(path))
+                        failed = True
+                        continue
+                    # A hidraw read returns one report. Treating the bytes as
+                    # one report keeps an input report (which can contain
+                    # 0x11) from being mistaken for a notification.
+                    line = notification_line(item["node"], data)
+                    if line is None:
+                        continue
+                    output.write(json.dumps(line, ensure_ascii=False) + "\n")
+                    output.flush()
+                if failed:
+                    # A node went away: rescan at once, not after the interval.
+                    break
+    finally:
+        for item in opened.values():
+            _close_node(item)
+
+
+def _close_node(item):
+    try:
+        os.close(item["fd"])
+    except OSError:
+        pass
+
+
+def parse_watch_args(args):
+    """(sysfs_root, dev_root) from the watch options, or None when malformed."""
+    options = {"sysfs_root": SYSFS_HIDRAW, "dev_root": DEV_ROOT}
+    index = 0
+    while index < len(args):
+        if args[index] not in ("--sysfs", "--dev") or index + 1 >= len(args) or not args[index + 1]:
+            return None
+        options["sysfs_root" if args[index] == "--sysfs" else "dev_root"] = args[index + 1]
+        index += 2
+    return options
+
+
 def main(argv):
     if len(argv) >= 1 and argv[0] == "snapshot" and argv[1:] in ([], ["--details"]):
         result = snapshot(run_openlogi, details=argv[1:] == ["--details"], solaar=solaar_running())
@@ -391,6 +601,20 @@ def main(argv):
             result = backlights(run_openlogi, solaar=solaar_running())
         else:
             result = backlights(run_openlogi, solaar=False, names=names)
+    elif argv[:1] == ["watch"]:
+        options = parse_watch_args(argv[1:])
+        if options is None:
+            print(__doc__.strip(), file=sys.stderr)
+            return 2
+        try:
+            watch(**options)
+        except (KeyboardInterrupt, BrokenPipeError):
+            pass
+        except Exception:
+            # The listener runs in the shell's log; never raise a traceback
+            # there. The caller falls back to the card-opening read.
+            pass
+        return 0
     elif len(argv) == 4 and argv[0] == "set":
         try:
             result = change(run_openlogi, argv[1], argv[2], argv[3])

@@ -399,6 +399,120 @@ function osdDevice(previous, devices, forceShow) {
   return { device: chosen, changed: changed }
 }
 
+// How long the Listener's notifications are kept: the card opens a few
+// hundred milliseconds after a press, and the read that learns the pair
+// needs the notification that came just before it.
+var NOTIFICATION_WINDOW = 1500
+
+// One line from `openlogi-bridge watch`, or null for anything else. Fields
+// are typed here too, so a malformed line cannot reach the OSD rules.
+function parseNotification(text) {
+  var raw = null
+  try { raw = JSON.parse(String(text || "")) } catch (error) { raw = null }
+  if (!raw || typeof raw !== "object") return null
+  if (typeof raw.source !== "string" || raw.source === "") return null
+  if (typeof raw.feature !== "number" || typeof raw.function !== "number") return null
+  if (!Array.isArray(raw.payload) || raw.payload.length < 2) return null
+  var payload = []
+  for (var i = 0; i < raw.payload.length; i++) {
+    var byte = raw.payload[i]
+    if (typeof byte !== "number" || !isFinite(byte) || byte < 0 || byte > 255) return null
+    payload.push(Math.floor(byte))
+  }
+  return {
+    source: raw.source, feature: Math.floor(raw.feature),
+    function: Math.floor(raw.function), payload: payload
+  }
+}
+
+// A learned backlight, or a notification, is identified by the source and the
+// feature index: only that keyboard's own backlight feature may move the OSD.
+function notificationKey(note) {
+  if (!note) return ""
+  return String(note.source) + "|" + String(note.feature)
+}
+
+// The notifications still inside the window, oldest first. `notes` carries
+// an `at` (milliseconds) stamped when the listener line arrived.
+function keepNotifications(notes, now, windowMs) {
+  var window = typeof windowMs === "number" ? windowMs : NOTIFICATION_WINDOW
+  var cutoff = now - window
+  var kept = []
+  var list = notes || []
+  for (var i = 0; i < list.length; i++) {
+    if (typeof list[i].at !== "number" || list[i].at > cutoff) kept.push(list[i])
+  }
+  return kept
+}
+
+// Appends one notification and drops the ones older than the window.
+function addNotification(notes, note, now, windowMs) {
+  var stamped = {}
+  for (var key in note) stamped[key] = note[key]
+  if (typeof stamped.at !== "number") stamped.at = now
+  return keepNotifications((notes || []).concat([stamped]), now, windowMs)
+}
+
+// The learned backlight pair, or null. Today's read gives `levels` and
+// `level`; the newest kept notification with function 0 and the same two
+// numbers in its first payload bytes names the feature that sent it. Nothing
+// hard-codes the feature index: it is per device and cannot be asked for
+// without sending a request (issue #4, docs/adr/0002).
+function learnBacklight(notes, backlight) {
+  if (!backlight || typeof backlight.levels !== "number" || typeof backlight.level !== "number") return null
+  var levels = Math.floor(backlight.levels)
+  var level = Math.floor(backlight.level)
+  if (levels <= 0 || level < 0 || level >= levels) return null
+  var list = notes || []
+  for (var i = list.length - 1; i >= 0; i--) {
+    var note = list[i]
+    if (!note || note.function !== 0) continue
+    if (!Array.isArray(note.payload) || note.payload.length < 2) continue
+    if (note.payload[0] !== levels || note.payload[1] !== level) continue
+    return {
+      source: String(note.source), feature: Math.floor(note.feature), levels: levels,
+      at: typeof note.at === "number" ? note.at : 0
+    }
+  }
+  return null
+}
+
+// The state a learned notification shows in the OSD, or null. Only a later
+// notification from the learned pair and with the learned number of levels
+// counts; its level is clamped to the steps the bar has.
+function notificationBacklight(learned, note) {
+  if (!learned || !note || note.function !== 0) return null
+  if (notificationKey(learned) !== notificationKey(note)) return null
+  if (!Array.isArray(note.payload) || note.payload.length < 2) return null
+  if (note.payload[0] !== learned.levels) return null
+  if (typeof learned.at === "number" && typeof note.at === "number" && note.at <= learned.at) return null
+  var levels = Math.floor(learned.levels)
+  if (levels <= 0) return null
+  var level = Math.max(0, Math.min(levels - 1, Math.floor(note.payload[1])))
+  return { on: level > 0, level: level, levels: levels }
+}
+
+// Whether a learned pair has sent a matching notification inside the window:
+// the card opening then skips its slower read and poll, because the OSD for
+// that press is already up.
+function hasRecentNotification(notes, learned, now, windowMs) {
+  if (!learned) return false
+  var window = typeof windowMs === "number" ? windowMs : NOTIFICATION_WINDOW
+  var cutoff = now - window
+  var list = notes || []
+  for (var i = list.length - 1; i >= 0; i--) {
+    var note = list[i]
+    if (!note || note.function !== 0) continue
+    if (notificationKey(note) !== notificationKey(learned)) continue
+    // The newest note from the pair is the one that matters: if it is not a
+    // backlight level any more, the card-opening read is the right fallback.
+    if (!Array.isArray(note.payload) || note.payload.length < 2) return false
+    if (note.payload[0] !== learned.levels) return false
+    return typeof note.at !== "number" || note.at >= cutoff
+  }
+  return false
+}
+
 // The bridge's answer to a change: "" when it landed, otherwise the text to
 // show under the block. Bridge codes become sentences; OpenLogi's own
 // messages are shown as they come.

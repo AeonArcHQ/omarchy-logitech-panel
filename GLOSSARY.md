@@ -37,6 +37,14 @@ The Channel the Device is talking to right now. Switching away from it moves the
 **Backlight Card**:
 OpenLogi's own on-screen indicator for the keyboard backlight level, a window of class `openlogi-backlight-osd`. The plugin hides it while it runs and shows the OSD instead.
 
+**Backlight Notification**:
+The HID++ long report (`0x11`) a Logitech keyboard sends when its own backlight key changes the level, before OpenLogi's card opens. The plugin listens to it read-only and learns the keyboard's feature index from the next OpenLogi read; it is never hard-coded.
+_Avoid_: Event, key event, HID event
+
+**Listener**:
+The long-running `openlogi-bridge watch` process that reads Backlight Notifications from the Logitech hidraw nodes. It only reads; it never writes to a node or sends a HID++ request.
+_Avoid_: Watcher, daemon, HID client
+
 **OSD**:
 Omarchy's on-screen indicator (the shell's `omarchy.osd` plugin), the one the brightness and volume keys show. The plugin shows it with the keyboard icon when a backlight key changes the level, with the level as `<level> / <max>` (`0 / <max>` while the backlight is off).
 _Avoid_: Popup, toast, notification

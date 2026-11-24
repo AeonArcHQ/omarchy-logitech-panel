@@ -9,8 +9,11 @@ import "Model.js" as Model
 // with --details while it is open, so changes made on the keyboard itself
 // (Fn+Esc, the backlight keys) show up. Changes go out one at a time through
 // `openlogi-bridge set`, shown at once and confirmed by the next snapshot.
-// When OpenLogi's backlight card opens (a Hyprland event), the backlight of
-// the Devices the last snapshot listed is read with `openlogi-bridge
+// `openlogi-bridge watch` listens read-only to the keyboard's HID++
+// notifications: once a backlight notification has been learned from the
+// card-opening read, its next press shows the OSD at once. Until then, when
+// OpenLogi's backlight card opens (a Hyprland event), the backlight of the
+// Devices the last snapshot listed is read with `openlogi-bridge
 // backlights --device <name>` and shown in the Omarchy OSD instead.
 Item {
   id: root
@@ -69,6 +72,13 @@ Item {
   property bool _osdForceShow: false
   // A level read was asked for while one was running: read again after it.
   property bool _osdAgain: false
+  // Whether the 300 ms level poll runs while the card is open. A learned
+  // notification that already showed the OSD stops it.
+  property bool _osdPoll: false
+  // The Listener's last notifications, oldest first, and the learned
+  // backlight pair. Both live only in memory.
+  property var _notifications: []
+  property var _learned: null
   // The newest payload that arrived while the fallback `omarchy-shell shell
   // summon` process was still running; shown when it exits, so a fast run of
   // key presses ends on the last level.
@@ -162,7 +172,24 @@ Item {
     if (decision.device === null) return
     root._osdSeen = Model.osdMemory(parsed.devices)
     root._osdForceShow = false
+    // Today's read teaches which feature on which source sent the backlight
+    // notification. A read that does not match keeps what was learned before.
+    root._notifications = Model.keepNotifications(root._notifications, Date.now())
+    root._learned = Model.learnBacklight(root._notifications, decision.device.backlight) || root._learned
     if (decision.changed) root.showOsd(decision.device.backlight)
+  }
+
+  // One line from the Listener. A learned backlight notification shows the
+  // OSD at once; anything else is only kept for the next learning read.
+  function onNotification(line) {
+    var note = Model.parseNotification(line)
+    if (note === null) return
+    root._notifications = Model.addNotification(root._notifications, note, Date.now())
+    var backlight = Model.notificationBacklight(root._learned, note)
+    if (backlight === null) return
+    // The OSD for this press is already up: the poll would only show it again.
+    root._osdPoll = false
+    root.showOsd(backlight)
   }
 
   // Omarchy's own keyboard-backlight indicator, so the OSD matches the one
@@ -214,6 +241,14 @@ Item {
       root._osdOpen = true
       root._osdAddress = fields[0]
       root._osdForceShow = true
+      // A learned pair that just sent a notification already showed the OSD
+      // for this press; reading now would only show a second, slower one.
+      if (root._learned !== null
+          && Model.hasRecentNotification(root._notifications, root._learned, Date.now())) {
+        root._osdPoll = false
+        return
+      }
+      root._osdPoll = true
       root.readBacklights()
       osdTimer.restart()
     } else if (name === "closewindow" && root._osdOpen) {
@@ -221,6 +256,7 @@ Item {
       if (closed !== root._osdAddress) return
       root._osdOpen = false
       root._osdAddress = ""
+      root._osdPoll = false
       osdTimer.stop()
     }
   }
@@ -236,7 +272,7 @@ Item {
     id: osdTimer
     interval: 300
     repeat: true
-    running: root._osdOpen
+    running: root._osdPoll
     onTriggered: root.readBacklights()
   }
 
@@ -333,6 +369,23 @@ Item {
         root.readBacklights()
       }
     }
+  }
+
+  // The Listener is long-lived and read-only; Service restarts it after a
+  // short pause when it exits. With no hidraw node it exits quietly, and the
+  // card-opening read below keeps the OSD working as in #3.
+  Process {
+    id: listenerProcess
+    command: [root.bridgePath, "watch"]
+    running: true
+    stdout: SplitParser { onRead: function(line) { root.onNotification(line) } }
+    onExited: function(exitCode) { listenerRestart.restart() }
+  }
+
+  Timer {
+    id: listenerRestart
+    interval: 2000
+    onTriggered: listenerProcess.running = true
   }
 
   Process {
