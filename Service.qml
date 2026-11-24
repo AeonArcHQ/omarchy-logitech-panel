@@ -9,12 +9,11 @@ import "Model.js" as Model
 // with --details while it is open, so changes made on the keyboard itself
 // (Fn+Esc, the backlight keys) show up. Changes go out one at a time through
 // `openlogi-bridge set`, shown at once and confirmed by the next snapshot.
-// `openlogi-bridge watch` listens read-only to the keyboard's HID++
-// notifications: once a backlight notification has been learned from the
-// card-opening read, its next press shows the OSD at once. Until then, when
-// OpenLogi's backlight card opens (a Hyprland event), the backlight of the
-// Devices the last snapshot listed is read with `openlogi-bridge
-// backlights --device <name>` and shown in the Omarchy OSD instead.
+// `openlogi-bridge watch` listens read-only to the keyboard's HID++ reports.
+// At start, one backlight read through OpenLogi teaches the pair from the
+// keyboard's answer, so the first press already shows the OSD. If that answer
+// does not arrive, the card-opening read teaches it instead. Changes still go
+// through OpenLogi; nothing is ever written to a hidraw node.
 Item {
   id: root
 
@@ -75,10 +74,16 @@ Item {
   // Whether the 300 ms level poll runs while the card is open. A learned
   // notification that already showed the OSD stops it.
   property bool _osdPoll: false
-  // The Listener's last notifications, oldest first, and the learned
-  // backlight pair. Both live only in memory.
-  property var _notifications: []
+  // The Listener's last reports, oldest first, and the learned backlight
+  // pair. Both live only in memory.
+  property var _reports: []
   property var _learned: null
+  // The start-up learning read: when it started, and the online backlight
+  // names it last tried, so a Device coming online triggers one more read.
+  // Dates are milliseconds since the epoch and overflow a QML int, so this
+  // stays a real (a double), as Date.now() returns.
+  property real _learnStarted: 0
+  property string _learnNames: ""
   // The newest payload that arrived while the fallback `omarchy-shell shell
   // summon` process was still running; shown when it exits, so a fast run of
   // key presses ends on the last level.
@@ -128,6 +133,7 @@ Item {
     // a Blocker or still-searching answer must not take that back.
     root._hasDetails = root._hasDetails || result.hasDetails
     root.snap = result.snap
+    root.maybeLearnBacklight()
     var due = Model.warnings(root._warned, result.snap.devices)
     root._warned = due.memory
     if (root.lowBatteryWarnings) {
@@ -142,6 +148,52 @@ Item {
     }
     ruleProcess.command = ["hyprctl", "eval", root.hiddenBacklightRule]
     ruleProcess.running = true
+  }
+
+  // One backlight read before the first press. The Listener hears the answer
+  // to OpenLogi's request and learns the pair without showing an OSD. Runs
+  // when the Listener is up and nothing is learned, at start and when the set
+  // of online backlight Devices changes (a Device came online).
+  function maybeLearnBacklight() {
+    if (root._learned !== null) return
+    if (!listenerProcess.running || learnProcess.running) return
+    var names = Model.osdDeviceNames(root.snap)
+    if (names.length === 0) {
+      root._learnNames = ""
+      return
+    }
+    var key = names.join("|")
+    if (key === root._learnNames) return
+    root._learnNames = key
+    root._learnStarted = Date.now()
+    var command = [root.bridgePath, "backlights"]
+    for (var i = 0; i < names.length; i++) {
+      command.push("--device")
+      command.push(names[i])
+    }
+    learnProcess.command = command
+    learnProcess.running = true
+  }
+
+  function onLearning(text) {
+    var ended = Date.now()
+    var parsed = Model.parseBacklights(text)
+    if (parsed === null) return
+    root._reports = Model.keepReports(root._reports, ended)
+    var learned = null
+    for (var i = 0; i < parsed.devices.length && learned === null; i++) {
+      learned = Model.learnBacklightFromAnswer(root._reports, parsed.devices[i].backlight,
+        root._learnStarted, ended, Model.ANSWER_MARGIN)
+    }
+    if (learned === null) return
+    root._learned = learned
+    // A notification that arrived before the read finished can already
+    // confirm the provisional pair; show the level it carried.
+    var confirmation = Model.confirmBacklight(root._learned, root._reports)
+    root._learned = confirmation.learned
+    if (confirmation.notification === null) return
+    var backlight = Model.notificationBacklight(root._learned, confirmation.notification)
+    if (backlight !== null) root.showOsd(backlight)
   }
 
   function readBacklights() {
@@ -174,17 +226,22 @@ Item {
     root._osdForceShow = false
     // Today's read teaches which feature on which source sent the backlight
     // notification. A read that does not match keeps what was learned before.
-    root._notifications = Model.keepNotifications(root._notifications, Date.now())
-    root._learned = Model.learnBacklight(root._notifications, decision.device.backlight) || root._learned
+    root._reports = Model.keepReports(root._reports, Date.now())
+    root._learned = Model.learnBacklight(root._reports, decision.device.backlight) || root._learned
     if (decision.changed) root.showOsd(decision.device.backlight)
   }
 
-  // One line from the Listener. A learned backlight notification shows the
-  // OSD at once; anything else is only kept for the next learning read.
-  function onNotification(line) {
-    var note = Model.parseNotification(line)
+  // One line from the Listener: a notification or an answer. The first
+  // notification from a pair learned from an answer confirms it, or drops it
+  // when its levels no longer match so the card-opening read can take over.
+  function onListenerLine(line) {
+    var note = Model.parseReport(line)
     if (note === null) return
-    root._notifications = Model.addNotification(root._notifications, note, Date.now())
+    root._reports = Model.addReport(root._reports, note, Date.now())
+    if (root._learned !== null && note.answer !== true) {
+      var confirmation = Model.confirmBacklight(root._learned, root._reports)
+      root._learned = confirmation.learned
+    }
     var backlight = Model.notificationBacklight(root._learned, note)
     if (backlight === null) return
     // The OSD for this press is already up: the poll would only show it again.
@@ -244,7 +301,7 @@ Item {
       // A learned pair that just sent a notification already showed the OSD
       // for this press; reading now would only show a second, slower one.
       if (root._learned !== null
-          && Model.hasRecentNotification(root._notifications, root._learned, Date.now())) {
+          && Model.hasRecentNotification(root._reports, root._learned, Date.now())) {
         root._osdPoll = false
         return
       }
@@ -261,7 +318,10 @@ Item {
     }
   }
 
-  Component.onCompleted: root.applyHiddenBacklightRule()
+  Component.onCompleted: {
+    root.applyHiddenBacklightRule()
+    root.maybeLearnBacklight()
+  }
 
   Connections {
     target: Hyprland
@@ -371,6 +431,20 @@ Item {
     }
   }
 
+  // One backlight read through OpenLogi at start, to learn the pair from the
+  // keyboard's answer before the first press. It never shows the OSD.
+  Process {
+    id: learnProcess
+    running: false
+    command: []
+    stdout: StdioCollector { id: learnOut; waitForEnd: true }
+    onExited: function(exitCode) {
+      root.onLearning(learnOut.text)
+      // The online set may have changed while this read ran.
+      root.maybeLearnBacklight()
+    }
+  }
+
   // The Listener is long-lived and read-only; Service restarts it after a
   // short pause when it exits. With no hidraw node it exits quietly, and the
   // card-opening read below keeps the OSD working as in #3.
@@ -378,7 +452,10 @@ Item {
     id: listenerProcess
     command: [root.bridgePath, "watch"]
     running: true
-    stdout: SplitParser { onRead: function(line) { root.onNotification(line) } }
+    stdout: SplitParser { onRead: function(line) { root.onListenerLine(line) } }
+    onRunningChanged: {
+      if (running) root.maybeLearnBacklight()
+    }
     onExited: function(exitCode) { listenerRestart.restart() }
   }
 

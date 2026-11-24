@@ -14,9 +14,10 @@
       them.
   openlogi-bridge watch [--sysfs <dir>] [--dev <dir>]
       Long-running: listens read-only on the Logitech hidraw nodes and prints
-      one JSON line for every HID++ notification (a long report whose
-      low software-id nibble is 0). Short reports and answers print nothing.
-      The sysfs root and /dev are parameters so a test can use a fake tree.
+      one JSON line for every HID++ long report: notifications (software id 0)
+      and answers (non-zero software id). `answer` tells them apart. Short
+      reports print nothing. The sysfs root and /dev are parameters so a test
+      can use a fake tree.
   openlogi-bridge set <device-id> fn-lock on|off
   openlogi-bridge set <device-id> backlight on|off|auto:on|auto:off|level:<n>
       One JSON object: {"ok": true} or {"ok": false, "error": <message>}.
@@ -24,7 +25,7 @@
 The bridge never sends HID++ requests and never writes to a hidraw node
 (docs/adr/0001, amended by docs/adr/0002): every read and change that needs a
 request goes through the `openlogi` command and its running Agent. The
-listener above only reads unsolicited notifications. OpenLogi's output is
+listener above only reads; it sends no request. OpenLogi's output is
 treated as untrusted: fields are typed and bounded before the shell sees
 them, and values sent back to OpenLogi come only from a fixed vocabulary.
 """
@@ -402,24 +403,23 @@ def change(openlogi, device_id, setting, value):
 
 
 def parse_report(data):
-    """One HID++ notification, or None for anything else.
+    """One HID++ long report, or None for anything else.
 
-    A report is a notification when it is a long report (0x11) and the low
-    nibble of byte 3, the software id, is 0. Answers carry a non-zero
-    software id and short reports (0x10) cannot carry a payload, so both are
-    ignored.
+    A long report (0x11) is a notification when the low nibble of byte 3, the
+    software id, is 0, and an answer to a request otherwise. Short reports
+    (0x10) cannot carry a payload, so they are ignored.
     """
     if not isinstance(data, (bytes, bytearray, memoryview)):
         return None
     data = bytes(data)
     if len(data) < HIDPP_LONG_LENGTH or data[0] != HIDPP_LONG_REPORT:
         return None
-    if data[3] & 0x0F:
-        return None
+    software_id = data[3] & 0x0F
     return {
         "device": data[1],
         "feature": data[2],
         "function": data[3] >> 4,
+        "answer": software_id != 0,
         "payload": list(data[4:HIDPP_LONG_LENGTH]),
     }
 
@@ -483,8 +483,8 @@ def open_readonly(path):
         return None
 
 
-def notification_line(node, report):
-    """The JSON object for one notification, or None."""
+def report_line(node, report):
+    """The JSON object for one long report, notification or answer."""
     parsed = parse_report(report)
     if parsed is None:
         return None
@@ -494,7 +494,7 @@ def notification_line(node, report):
 
 def watch(sysfs_root=SYSFS_HIDRAW, dev_root=DEV_ROOT, out=None,
           scan_interval=WATCH_RESCAN, idle_rescans=WATCH_IDLE_RESCANS):
-    """Listens read-only on the Logitech hidraw nodes and prints notification lines.
+    """Listens read-only on the Logitech hidraw nodes and prints report lines.
 
     Rescans every `scan_interval` seconds and after a node errors or
     disappears, so a reconnect that renumbers the nodes is picked up. When no
@@ -556,8 +556,8 @@ def watch(sysfs_root=SYSFS_HIDRAW, dev_root=DEV_ROOT, out=None,
                         continue
                     # A hidraw read returns one report. Treating the bytes as
                     # one report keeps an input report (which can contain
-                    # 0x11) from being mistaken for a notification.
-                    line = notification_line(item["node"], data)
+                    # 0x11) from being mistaken for a HID++ report.
+                    line = report_line(item["node"], data)
                     if line is None:
                         continue
                     output.write(json.dumps(line, ensure_ascii=False) + "\n")

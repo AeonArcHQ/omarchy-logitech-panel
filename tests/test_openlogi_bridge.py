@@ -334,12 +334,15 @@ class ChangeTest(unittest.TestCase):
 # The unsolicited long report captured in issue #4 when the owner stepped the
 # backlight: 11 ff 0b 00 08 LL 04 00 ... (level 5 here).
 BACKLIGHT_NOTIFICATION = bytes.fromhex("11ff0b0008050400") + bytes(12)
+# The answer OpenLogi's `backlight status` request draws from the keyboard:
+# 11 ff 0b 21 08 LL 04 ... (function 2, software id 1, level 2 here).
+BACKLIGHT_ANSWER = bytes.fromhex("11ff0b2108020400") + bytes(12)
 
 
 class ReportTest(unittest.TestCase):
     def test_the_captured_backlight_notification_parses(self):
         self.assertEqual(bridge.parse_report(BACKLIGHT_NOTIFICATION), {
-            "device": 0xFF, "feature": 0x0B, "function": 0,
+            "device": 0xFF, "feature": 0x0B, "function": 0, "answer": False,
             "payload": [8, 5, 4, 0] + [0] * 12})
 
     def test_a_short_report_prints_nothing(self):
@@ -350,10 +353,10 @@ class ReportTest(unittest.TestCase):
         # not be mistaken for the start of a HID++ notification.
         self.assertIsNone(bridge.parse_report(bytes.fromhex("0100001100000000")))
 
-    def test_an_answer_with_a_non_zero_software_id_prints_nothing(self):
-        answer = bytearray(BACKLIGHT_NOTIFICATION)
-        answer[3] = 0x12  # function 1, software id 2
-        self.assertIsNone(bridge.parse_report(bytes(answer)))
+    def test_an_answer_is_parsed_and_marked(self):
+        self.assertEqual(bridge.parse_report(BACKLIGHT_ANSWER), {
+            "device": 0xFF, "feature": 0x0B, "function": 2, "answer": True,
+            "payload": [8, 2, 4, 0] + [0] * 12})
 
     def test_a_truncated_or_foreign_report_prints_nothing(self):
         self.assertIsNone(bridge.parse_report(BACKLIGHT_NOTIFICATION[:10]))
@@ -361,11 +364,17 @@ class ReportTest(unittest.TestCase):
         self.assertIsNone(bridge.parse_report("not bytes"))
 
     def test_the_line_names_the_source_feature_function_and_payload(self):
-        line = bridge.notification_line({"identity": "e4:5f:01:00:00:00"}, BACKLIGHT_NOTIFICATION)
+        line = bridge.report_line({"identity": "e4:5f:01:00:00:00"}, BACKLIGHT_NOTIFICATION)
         self.assertEqual(line, {
             "source": "e4:5f:01:00:00:00:255", "feature": 11, "function": 0,
-            "payload": [8, 5, 4, 0] + [0] * 12})
-        self.assertIsNone(bridge.notification_line({"identity": "x"}, bytes(20)))
+            "answer": False, "payload": [8, 5, 4, 0] + [0] * 12})
+        self.assertIsNone(bridge.report_line({"identity": "x"}, bytes(20)))
+
+    def test_an_answer_line_is_marked_as_an_answer(self):
+        line = bridge.report_line({"identity": "e4:5f:01:00:00:00"}, BACKLIGHT_ANSWER)
+        self.assertEqual(line, {
+            "source": "e4:5f:01:00:00:00:255", "feature": 11, "function": 2,
+            "answer": True, "payload": [8, 2, 4, 0] + [0] * 12})
 
 
 class FindNodesTest(unittest.TestCase):
@@ -434,6 +443,20 @@ class WatchTest(unittest.TestCase):
                 bridge.watch(sysfs_root=str(root / "sys"), dev_root=str(root / "dev"),
                              out=out, scan_interval=0.01, idle_rescans=1)
             self.assertEqual(json.loads(out.getvalue().splitlines()[0])["payload"][1], 5)
+
+    def test_watch_prints_an_answer_from_a_fake_node(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            FindNodesTest().write_node(root, "sys", "dev", "hidraw6", uniq="e4:5f:01")
+            (root / "dev" / "hidraw6").write_bytes(BACKLIGHT_ANSWER)
+            out = io.StringIO()
+            nodes = bridge.find_nodes(str(root / "sys"), str(root / "dev"))
+            with mock.patch.object(bridge, "find_nodes", side_effect=[nodes, []]):
+                bridge.watch(sysfs_root=str(root / "sys"), dev_root=str(root / "dev"),
+                             out=out, scan_interval=0.01, idle_rescans=1)
+            line = json.loads(out.getvalue().splitlines()[0])
+            self.assertTrue(line["answer"])
+            self.assertEqual((line["feature"], line["function"]), (11, 2))
 
     def test_an_empty_scan_waits_before_the_next_one(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bridge.time, "sleep") as sleeper:

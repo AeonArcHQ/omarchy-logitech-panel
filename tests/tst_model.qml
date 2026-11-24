@@ -440,10 +440,11 @@ TestCase {
   }
 
   // One line from `openlogi-bridge watch`, as Service hands it to the rules.
-  function notification(source, feature, payload, at, fn) {
+  function notification(source, feature, payload, at, fn, isAnswer) {
     return {
       source: source || "e4:5f:01:00:00:00:255", feature: feature === undefined ? 11 : feature,
-      function: fn === undefined ? 0 : fn, payload: payload || [8, 2, 4, 0], at: at === undefined ? 1000 : at
+      function: fn === undefined ? 0 : fn, payload: payload || [8, 2, 4, 0],
+      at: at === undefined ? 1000 : at, answer: isAnswer === true
     }
   }
 
@@ -454,10 +455,10 @@ TestCase {
       notification("bt", 11, [8, 3], 300, 1)
     ]
     compare(Model.learnBacklight(notes, { on: true, level: 3, levels: 8 }),
-      { source: "bt", feature: 11, levels: 8, at: 200 })
+      { source: "bt", feature: 11, levels: 8, at: 200, confirmed: true })
     // Off is level 0, and learning still marks the pair.
     compare(Model.learnBacklight([notification("bt", 11, [8, 0], 400)], { on: false, level: 0, levels: 8 }),
-      { source: "bt", feature: 11, levels: 8, at: 400 })
+      { source: "bt", feature: 11, levels: 8, at: 400, confirmed: true })
   }
 
   function test_learning_needs_the_same_levels_and_level_and_a_notification() {
@@ -469,9 +470,64 @@ TestCase {
     compare(Model.learnBacklight(notes, { on: true, level: 3, levels: 8 }), null)
     // The older notification did match its own levels and level.
     compare(Model.learnBacklight(notes, { on: true, level: 3, levels: 7 }),
-      { source: "bt", feature: 11, levels: 7, at: 100 })
+      { source: "bt", feature: 11, levels: 7, at: 100, confirmed: true })
     compare(Model.learnBacklight(notes, null), null)
     compare(Model.learnBacklight(notes, { level: 3, levels: 0 }), null)
+  }
+
+  function test_an_answer_inside_the_learning_read_marks_the_pair() {
+    var notes = [
+      notification("bt", 11, [8, 2], 100, 2, true),
+      notification("bt", 11, [8, 2], 200, 2, true)
+    ]
+    compare(Model.learnBacklightFromAnswer(notes, { level: 2, levels: 8 }, 90, 210),
+      { source: "bt", feature: 11, levels: 8, at: 200, confirmed: false, fromAnswer: true })
+    // The answer must carry the read's levels and level, function 2, and land
+    // inside the read (plus the margin); a notification is not an answer.
+    compare(Model.learnBacklightFromAnswer([notification("bt", 11, [8, 3], 200, 2, true)],
+      { level: 2, levels: 8 }, 90, 210), null)
+    compare(Model.learnBacklightFromAnswer([notification("bt", 11, [8, 2], 200)],
+      { level: 2, levels: 8 }, 90, 210), null)
+    compare(Model.learnBacklightFromAnswer([notification("bt", 11, [8, 2], 200, 1, true)],
+      { level: 2, levels: 8 }, 90, 210), null)
+    compare(Model.learnBacklightFromAnswer([notification("bt", 11, [8, 2], 900, 2, true)],
+      { level: 2, levels: 8 }, 100, 200, 100), null)
+    // A small margin accepts an answer that lands just outside the read.
+    compare(Model.learnBacklightFromAnswer([notification("bt", 11, [8, 2], 450, 2, true)],
+      { level: 2, levels: 8 }, 500, 600, 100).source, "bt")
+    // Real millisecond timestamps are far past 2^31; the window still works.
+    var now = Date.now()
+    compare(Model.learnBacklightFromAnswer([notification("bt", 11, [8, 2], now, 2, true)],
+      { level: 2, levels: 8 }, now - 50, now, 0).source, "bt")
+    compare(Model.learnBacklightFromAnswer([notification("bt", 11, [8, 2], now - 1000, 2, true)],
+      { level: 2, levels: 8 }, now - 50, now, 0), null)
+  }
+
+  function test_the_first_notification_confirms_or_replaces_an_answer_pair() {
+    var learned = { source: "bt", feature: 11, levels: 8, at: 1000, confirmed: false, fromAnswer: true }
+    var matching = notification("bt", 11, [8, 5], 1200)
+    var confirmed = Model.confirmBacklight(learned, [matching])
+    compare(confirmed.learned, { source: "bt", feature: 11, levels: 8, at: 1000, confirmed: true, fromAnswer: true })
+    compare(confirmed.notification, matching)
+    // The first notification from the pair with another level count replaces
+    // the provisional pair: the caller drops it and waits for the fallback.
+    compare(Model.confirmBacklight(learned, [notification("bt", 11, [7, 5], 1200)]),
+      { learned: null, notification: null })
+    // Answers and other pairs do not confirm it; a card-opening pair is
+    // already confirmed.
+    compare(Model.confirmBacklight(learned, [notification("bt", 11, [8, 5], 1200, 2, true)]).learned, learned)
+    compare(Model.confirmBacklight(learned, [notification("other", 11, [8, 5], 1200)]).learned, learned)
+    compare(Model.confirmBacklight(learned, [notification("bt", 11, [8, 5], 900)]).learned, learned)
+    compare(Model.confirmBacklight({ source: "bt", feature: 11, levels: 8, at: 1, confirmed: true },
+      [matching]), { learned: { source: "bt", feature: 11, levels: 8, at: 1, confirmed: true }, notification: null })
+  }
+
+  function test_a_pair_learned_from_an_answer_shows_the_first_notification_level() {
+    var learned = { source: "bt", feature: 11, levels: 8, at: 1000, confirmed: false, fromAnswer: true }
+    compare(Model.notificationBacklight(learned, notification("bt", 11, [8, 0], 1200)),
+      { on: false, level: 0, levels: 8 })
+    compare(Model.notificationBacklight(learned, notification("bt", 11, [8, 6], 1200)),
+      { on: true, level: 6, levels: 8 })
   }
 
   function test_a_later_learned_notification_shows_the_level_at_once() {
@@ -498,12 +554,12 @@ TestCase {
     compare(Model.notificationBacklight(learned, notification("bt", 11, [8, 99], 300)).level, 7)
   }
 
-  function test_kept_notifications_expire_after_the_window() {
-    var notes = Model.addNotification([], notification("bt", 11, [8, 2]), 1000)
-    notes = Model.addNotification(notes, notification("bt", 11, [8, 3], 2000), 2000)
+  function test_kept_reports_expire_after_the_window() {
+    var notes = Model.addReport([], notification("bt", 11, [8, 2]), 1000)
+    notes = Model.addReport(notes, notification("bt", 11, [8, 3], 2000), 2000)
     compare(notes.map(function(n) { return n.at }), [1000, 2000])
-    compare(Model.keepNotifications(notes, 3000).map(function(n) { return n.at }), [2000])
-    compare(Model.keepNotifications(notes, 4000).length, 0)
+    compare(Model.keepReports(notes, 3000).map(function(n) { return n.at }), [2000])
+    compare(Model.keepReports(notes, 4000).length, 0)
   }
 
   function test_the_card_opening_skips_its_read_only_for_a_recent_learned_pair() {
@@ -524,15 +580,20 @@ TestCase {
       source: "e4:5f:01:00:00:00:255", feature: 11, function: 0,
       payload: [8, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     })
-    compare(Model.parseNotification(line), {
-      source: "e4:5f:01:00:00:00:255", feature: 11, function: 0,
+    compare(Model.parseReport(line), {
+      source: "e4:5f:01:00:00:00:255", feature: 11, function: 0, answer: false,
       payload: [8, 5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     })
-    compare(Model.parseNotification("not json"), null)
-    compare(Model.parseNotification(JSON.stringify({ source: "", feature: 11, function: 0, payload: [8, 5] })), null)
-    compare(Model.parseNotification(JSON.stringify({ source: "x", feature: 11, function: 0, payload: [8] })), null)
-    compare(Model.parseNotification(JSON.stringify({ source: "x", feature: 11, function: 0, payload: [8, 300] })), null)
-    compare(Model.parseNotification(JSON.stringify({ source: "x", feature: "11", function: 0, payload: [8, 5] })), null)
+    var answer = JSON.stringify({
+      source: "e4:5f:01:00:00:00:255", feature: 11, function: 2, answer: true,
+      payload: [8, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    })
+    compare(Model.parseReport(answer).answer, true)
+    compare(Model.parseReport("not json"), null)
+    compare(Model.parseReport(JSON.stringify({ source: "", feature: 11, function: 0, payload: [8, 5] })), null)
+    compare(Model.parseReport(JSON.stringify({ source: "x", feature: 11, function: 0, payload: [8] })), null)
+    compare(Model.parseReport(JSON.stringify({ source: "x", feature: 11, function: 0, payload: [8, 300] })), null)
+    compare(Model.parseReport(JSON.stringify({ source: "x", feature: "11", function: 0, payload: [8, 5] })), null)
   }
 
   function test_osd_names_skip_a_name_two_listed_devices_share() {

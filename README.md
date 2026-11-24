@@ -21,10 +21,10 @@ not affiliated with OpenLogi or Logitech.
   Use the Easy-Switch keys.
 - The keyboard's backlight keys show the Omarchy OSD, with the level as
   `<level> / <max>` (`0 / <max>` while the backlight is off), and OpenLogi's
-  own backlight card is hidden while the plugin runs. After the first press
-  has taught the plugin the keyboard's notification, later presses show it at
-  once; if the keyboard's hidraw node is not readable, the card-opening read
-  still shows it.
+  own backlight card is hidden while the plugin runs. At start, one backlight
+  read teaches the plugin the keyboard's answer, so every press, the first
+  included, shows the OSD at once; if no answer is seen or the keyboard's
+  hidraw node is not readable, the card-opening read still shows it.
 - A notification at 15% and another at 5%, once per discharge.
 - When something stops the panel from reaching the devices (OpenLogi missing,
   its agent stopped, Solaar holding the devices), the bar shows 󰀦 and the
@@ -68,24 +68,26 @@ omarchy plugin remove com.aeonarc.logitech-panel
   JSON API (`openlogi api devices`, `fn-lock`, `easy-switch`) and the
   `openlogi backlight` command, and prints one bounded JSON object.
   `watch` is long-running: it finds Logitech hidraw nodes through sysfs, opens
-  them with `O_RDONLY` only, and prints one JSON line per HID++ notification
-  (a long `0x11` report with software id 0). It ignores short reports and
-  answers, rescans on reconnect, and exits quietly when no node is readable.
-  It never writes to a node; the `uaccess` tag from OpenLogi's udev rule is
-  what makes it readable.
+  them with `O_RDONLY` only, and prints one JSON line per HID++ long report:
+  notifications and the Device's answers to OpenLogi's requests, marked
+  `answer: true|false`. It ignores short reports, rescans on reconnect, and
+  exits quietly when no node is readable. It never writes to a node; the
+  `uaccess` tag from OpenLogi's udev rule is what makes it readable.
   `backlights` reads the backlight state of the online Devices that have the
   Capability, for the OSD; `backlights --device <name>` (repeatable) reads
   only those names, without the inventory and Solaar checks, because the last
   snapshot already chose them. `set <device> fn-lock|backlight <value>` accepts
   only a fixed vocabulary and refuses devices that are not online.
 - `Model.js`: what the bar, the tooltip, the panel, the warnings and the
-  backlight OSD show.
+  backlight OSD show, and how a backlight pair is learned from an answer or a
+  notification.
 - `Service.qml`: polls the bridge (every minute with the panel closed, every
   4 s with it open), sends changes one at a time, and hides OpenLogi's
   backlight card with a runtime Hyprland rule.
   `LogitechPanel.qml`: bar entry and panel.
 - The plugin never sends HID++ requests and never writes to a device: it only
-  listens read-only to the keyboard's own Backlight Notifications. See
+  listens read-only to the keyboard's Backlight Notifications and to its
+  Answers to OpenLogi. See
   [ADR 0001](docs/adr/0001-openlogi-as-the-engine.md) and
   [ADR 0002](docs/adr/0002-listen-to-hidpp-notifications.md).
 

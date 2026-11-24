@@ -38,11 +38,15 @@ The Channel the Device is talking to right now. Switching away from it moves the
 OpenLogi's own on-screen indicator for the keyboard backlight level, a window of class `openlogi-backlight-osd`. The plugin hides it while it runs and shows the OSD instead.
 
 **Backlight Notification**:
-The HID++ long report (`0x11`) a Logitech keyboard sends when its own backlight key changes the level, before OpenLogi's card opens. The plugin listens to it read-only and learns the keyboard's feature index from the next OpenLogi read; it is never hard-coded.
+The HID++ long report (`0x11`, function 0, software id 0) a Logitech keyboard sends when its own backlight key changes the level, before OpenLogi's card opens. The plugin listens to it read-only and the first one from a learned pair confirms that pair; the feature index is never hard-coded.
 _Avoid_: Event, key event, HID event
 
+**Answer**:
+A HID++ long report (`0x11`) carrying a non-zero software id, sent by a Device in reply to a request OpenLogi made. The Listener sees it read-only and learns the backlight pair from the answer to the start-up backlight read, without ever sending a request itself.
+_Avoid_: Response, reply, result
+
 **Listener**:
-The long-running `openlogi-bridge watch` process that reads Backlight Notifications from the Logitech hidraw nodes. It only reads; it never writes to a node or sends a HID++ request.
+The long-running `openlogi-bridge watch` process that reads HID++ reports (Backlight Notifications and Answers) from the Logitech hidraw nodes. It only reads; it never writes to a node or sends a HID++ request.
 _Avoid_: Watcher, daemon, HID client
 
 **OSD**:
