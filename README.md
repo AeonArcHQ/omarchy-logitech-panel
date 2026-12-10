@@ -62,6 +62,19 @@ omarchy plugin add https://github.com/AeonArcHQ/omarchy-logitech-panel --enable
 omarchy plugin remove com.aeonarc.logitech-panel
 ```
 
+The plugin hides OpenLogi's backlight card with a Hyprland runtime rule named
+`omarchy-logitech-panel-hide-backlight`, and disables that rule when it
+unloads. If the plugin was deleted while the shell was not running, clear the
+rule by hand:
+
+```sh
+hyprctl eval 'hl.window_rule({ name = "omarchy-logitech-panel-hide-backlight", match = { class = "^openlogi-backlight-osd$" }, enabled = false })'
+```
+
+A Hyprland restart also clears runtime rules. Version 1.0.2 and earlier added
+the rule without a name, so it stays after an update until the next config
+reload: run `hyprctl reload` once after updating.
+
 ## How it works
 
 - `openlogi-bridge`: Python helper. `snapshot [--details]` reads OpenLogi's
@@ -83,8 +96,8 @@ omarchy plugin remove com.aeonarc.logitech-panel
   notification.
 - `Service.qml`: polls the bridge (every minute with the panel closed, every
   4 s with it open), sends changes one at a time, and hides OpenLogi's
-  backlight card with a runtime Hyprland rule.
-  `LogitechPanel.qml`: bar entry and panel.
+  backlight card with a named runtime Hyprland rule that is disabled on
+  unload. `LogitechPanel.qml`: bar entry and panel.
 - The plugin never sends HID++ requests and never writes to a device: it only
   listens read-only to the keyboard's Backlight Notifications and to its
   Answers to OpenLogi. See

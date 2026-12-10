@@ -34,13 +34,13 @@ Item {
 
   readonly property string bridgePath: String(Qt.resolvedUrl("openlogi-bridge")).replace(/^file:\/\//, "")
   readonly property string phase: Model.phase(root.snap)
-  // OpenLogi's backlight card is an ordinary tiled window. A runtime rule,
-  // applied through `hyprctl eval`, sends it to a hidden special workspace
-  // without focus, so it neither shows nor moves the layout. The plugin writes
-  // no config file: a config reload drops runtime rules, so configreloaded
-  // applies this one again.
-  readonly property string backlightClass: "openlogi-backlight-osd"
-  readonly property string hiddenBacklightRule: "hl.window_rule({ match = { class = \"^openlogi-backlight-osd$\" }, float = true, workspace = \"special silent\", no_initial_focus = true, no_focus = true })"
+  // OpenLogi's backlight card is an ordinary tiled window. A named runtime
+  // rule, applied through `hyprctl eval`, sends it to a hidden special
+  // workspace without focus, so it neither shows nor moves the layout. The
+  // plugin writes no config file: a config reload drops runtime rules, so
+  // configreloaded applies this one again, and BacklightRule disables it when
+  // the plugin unloads so OpenLogi's own indicator shows again.
+  readonly property string backlightClass: Model.BACKLIGHT_CLASS
 
   property var _queue: []
   property var _running: null
@@ -88,7 +88,6 @@ Item {
   // summon` process was still running; shown when it exits, so a fast run of
   // key presses ends on the last level.
   property var _osdPending: null
-  property bool _ruleAgain: false
 
   function refresh() {
     if (snapshotProcess.running) {
@@ -139,15 +138,6 @@ Item {
     if (root.lowBatteryWarnings) {
       for (var i = 0; i < due.notify.length; i++) root.warn(due.notify[i])
     }
-  }
-
-  function applyHiddenBacklightRule() {
-    if (ruleProcess.running) {
-      root._ruleAgain = true
-      return
-    }
-    ruleProcess.command = ["hyprctl", "eval", root.hiddenBacklightRule]
-    ruleProcess.running = true
   }
 
   // One backlight read before the first press. The Listener hears the answer
@@ -289,7 +279,7 @@ Item {
     var name = String(event.name)
     if (name === "configreloaded") {
       // Runtime rules do not survive a reload.
-      root.applyHiddenBacklightRule()
+      hiddenBacklight.install()
       return
     }
     if (name === "openwindow") {
@@ -319,8 +309,19 @@ Item {
   }
 
   Component.onCompleted: {
-    root.applyHiddenBacklightRule()
     root.maybeLearnBacklight()
+  }
+
+  // Hides OpenLogi's Backlight Card while any bar instance is loaded. The
+  // last instance to unload disables the rule on Component.onDestruction, the
+  // hook the shell calls when it unloads the widget (disable, remove, or a
+  // shell reload). `execDetached` starts the cleanup even while the rest of
+  // Service is being torn down; the owner/session guards in the Lua keep an
+  // install that was already running from winning or a single screen from
+  // unhiding the card.
+  BacklightRule {
+    id: hiddenBacklight
+    run: function(lua) { Quickshell.execDetached(["hyprctl", "eval", lua]) }
   }
 
   Connections {
@@ -403,18 +404,6 @@ Item {
     running: false
     command: []
     onExited: root.flushNotices()
-  }
-
-  Process {
-    id: ruleProcess
-    running: false
-    command: []
-    onExited: function(exitCode) {
-      if (root._ruleAgain) {
-        root._ruleAgain = false
-        root.applyHiddenBacklightRule()
-      }
-    }
   }
 
   Process {
