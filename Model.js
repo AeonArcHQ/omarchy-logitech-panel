@@ -24,6 +24,16 @@ var FIXES = {
   incompatible: null,
   bridge: null
 }
+// The runtime Hyprland rule that hides OpenLogi's Backlight Card. It is named
+// so the plugin can disable it on unload without touching a rule the user
+// wrote by hand.
+var BACKLIGHT_RULE_NAME = "omarchy-logitech-panel-hide-backlight"
+var BACKLIGHT_CLASS = "openlogi-backlight-osd"
+// One token per shell process, shared by every Service that imports this
+// library (the bar creates one per screen). A newer token lets Hyprland drop
+// the owners a crashed shell left behind; within one shell it is the same for
+// every instance, so the Backlight Card stays hidden until the last one goes.
+var SHELL_SESSION = Date.now() * 1000 + Math.floor(Math.random() * 1000)
 
 function fill(template, args) {
   return String(template).replace(/%(\d)/g, function(match, n) {
@@ -593,4 +603,44 @@ function channelLabel(channel, t) {
 function detailError(code, t) {
   if (code === "ambiguous-name") return t("change.ambiguous-name")
   return fill(t("detail.error"), [code])
+}
+
+// The `hyprctl eval` Lua that adds (`closing` false) or removes (`closing`
+// true) this plugin instance from the set of instances that need OpenLogi's
+// Backlight Card hidden. The rule is enabled while any instance is loaded, so
+// one bar instance going away with its screen does not unhide the card; it is
+// disabled when the set is empty, which is the plugin unloading. `owner`
+// identifies the instance and `session` the shell that created it: a newer
+// session drops owners left by a crashed shell, and an older, delayed eval is
+// ignored, so it cannot revive the rule. Disabling it is how Hyprland removes
+// a named runtime rule; rules the user wrote have other names and are left
+// alone. Borrowed from the shell's own remote-session service.
+function backlightRuleLua(session, owner, closing) {
+  var id = JSON.stringify(String(owner || ""))
+  var token = Math.floor(Number(session))
+  if (!(token >= 0)) token = 0
+  var lua = "omarchy_logitech_panel_session = omarchy_logitech_panel_session or 0; "
+    + "omarchy_logitech_panel_closed = omarchy_logitech_panel_closed or {}; "
+    + "omarchy_logitech_panel_owners = omarchy_logitech_panel_owners or {}; "
+    + "local session = " + token + "; "
+    + "if session > omarchy_logitech_panel_session then "
+    + "omarchy_logitech_panel_session = session; "
+    + "omarchy_logitech_panel_closed = {}; "
+    + "omarchy_logitech_panel_owners = {} end; "
+    + "if session == omarchy_logitech_panel_session then "
+  if (closing) {
+    lua += "omarchy_logitech_panel_closed[" + id + "] = true; "
+      + "omarchy_logitech_panel_owners[" + id + "] = nil; "
+  } else {
+    lua += "if not omarchy_logitech_panel_closed[" + id + "] then "
+      + "omarchy_logitech_panel_owners[" + id + "] = true; "
+  }
+  lua += 'hl.window_rule({ name = "' + BACKLIGHT_RULE_NAME
+    + '", match = { class = "^' + BACKLIGHT_CLASS + '$" }, float = true, '
+    + 'workspace = "special silent", no_initial_focus = true, no_focus = true, enabled = '
+  lua += closing ? "next(omarchy_logitech_panel_owners) ~= nil" : "true"
+  lua += " }); "
+  if (!closing) lua += "end "
+  lua += "end"
+  return lua
 }
