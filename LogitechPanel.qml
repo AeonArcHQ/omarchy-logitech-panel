@@ -1,6 +1,5 @@
+pragma ComponentBehavior: Bound
 import QtQuick
-import Quickshell
-import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -47,7 +46,7 @@ Panel {
     formatNumber: root.num
   }
 
-  IpcHandler {
+  Commons.ShellIpc {
     target: root.ipcTarget
     function open(): void { root.open() }
     function close(): void { root.close() }
@@ -366,8 +365,9 @@ Panel {
       Repeater {
         model: block.device.easy_switch ? block.device.easy_switch.channels : []
         delegate: Item {
+          id: channelRow
           required property var modelData
-          readonly property bool current: block.device.easy_switch.current === modelData.channel
+          readonly property bool current: block.device.easy_switch.current === channelRow.modelData.channel
           width: parent ? parent.width : 0
           implicitHeight: channelText.implicitHeight
 
@@ -376,9 +376,9 @@ Panel {
             anchors.left: parent.left
             anchors.right: currentText.left
             anchors.rightMargin: Style.space(8)
-            text: Model.channelLabel(modelData, root.tr)
-            color: modelData.paired ? root.fg : root.dim
-            font.bold: parent.current
+            text: Model.channelLabel(channelRow.modelData, root.tr)
+            color: channelRow.modelData.paired ? root.fg : root.dim
+            font.bold: channelRow.current
             wrapMode: Text.NoWrap
             elide: Text.ElideRight
           }
@@ -386,7 +386,7 @@ Panel {
             id: currentText
             anchors.right: parent.right
             anchors.rightMargin: Style.space(6)
-            visible: parent.current
+            visible: channelRow.current
             text: root.tr("channel.current")
             color: root.dim
             wrapMode: Text.NoWrap
@@ -414,6 +414,7 @@ Panel {
 
   // A titled block, laid out like the sections of omarchy.monitor.
   component Section: Column {
+    id: section
     property string title: ""
     property string error: ""
     default property alias rows: body.data
@@ -422,11 +423,11 @@ Panel {
     spacing: Style.space(6)
 
     PanelSeparator { width: parent.width; foreground: root.fg }
-    PanelSectionHeader { text: parent.title; foreground: root.fg; fontFamily: root.fontFamily }
+    PanelSectionHeader { text: section.title; foreground: root.fg; fontFamily: root.fontFamily }
     PlainText {
       width: parent.width
-      visible: parent.error !== ""
-      text: Model.detailError(parent.error, root.tr)
+      visible: section.error !== ""
+      text: Model.detailError(section.error, root.tr)
       color: root.urgent
     }
     Column {
