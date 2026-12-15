@@ -23,7 +23,7 @@ TestCase {
       battery: { percentage: 100, status: "discharging" },
       capabilities: { backlight: true, fn_lock: true, easy_switch: true }
     }
-    for (var key in extra) device[key] = extra[key]
+    for (const key in extra) device[key] = extra[key]
     return device
   }
 
@@ -275,7 +275,7 @@ TestCase {
   // The text the bridge prints for one snapshot.
   function snapshotText(devices, extra) {
     var raw = { blocker: null, inventory: "ready", devices: devices }
-    for (var key in extra) raw[key] = extra[key]
+    for (const key in extra) raw[key] = extra[key]
     return JSON.stringify(raw)
   }
 

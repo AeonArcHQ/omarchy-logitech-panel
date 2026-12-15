@@ -136,7 +136,7 @@ Item {
     var due = Model.warnings(root._warned, result.snap.devices)
     root._warned = due.memory
     if (root.lowBatteryWarnings) {
-      for (var i = 0; i < due.notify.length; i++) root.warn(due.notify[i])
+      for (let i = 0; i < due.notify.length; i++) root.warn(due.notify[i])
     }
   }
 
@@ -157,7 +157,7 @@ Item {
     root._learnNames = key
     root._learnStarted = Date.now()
     var command = [root.bridgePath, "backlights"]
-    for (var i = 0; i < names.length; i++) {
+    for (let i = 0; i < names.length; i++) {
       command.push("--device")
       command.push(names[i])
     }
@@ -171,7 +171,7 @@ Item {
     if (parsed === null) return
     root._reports = Model.keepReports(root._reports, ended)
     var learned = null
-    for (var i = 0; i < parsed.devices.length && learned === null; i++) {
+    for (let i = 0; i < parsed.devices.length && learned === null; i++) {
       learned = Model.learnBacklightFromAnswer(root._reports, parsed.devices[i].backlight,
         root._learnStarted, ended, Model.ANSWER_MARGIN)
     }
@@ -197,7 +197,7 @@ Item {
     // read.
     var names = Model.osdDeviceNames(root.snap)
     var command = [root.bridgePath, "backlights"]
-    for (var i = 0; i < names.length; i++) {
+    for (let i = 0; i < names.length; i++) {
       command.push("--device")
       command.push(names[i])
     }
@@ -229,7 +229,7 @@ Item {
     if (note === null) return
     root._reports = Model.addReport(root._reports, note, Date.now())
     if (root._learned !== null && note.answer !== true) {
-      var confirmation = Model.confirmBacklight(root._learned, root._reports)
+      const confirmation = Model.confirmBacklight(root._learned, root._reports)
       root._learned = confirmation.learned
     }
     var backlight = Model.notificationBacklight(root._learned, note)
@@ -246,7 +246,7 @@ Item {
   function showOsd(backlight) {
     var json = JSON.stringify(Model.osdPayload(backlight, root.formatNumber))
     if (root.shell && typeof root.shell.summon === "function") {
-      var shown = false
+      let shown = false
       try { shown = root.shell.summon("omarchy.osd", json) } catch (error) { shown = false }
       if (shown) {
         // The in-process OSD already carries the newest level; a payload still
@@ -283,7 +283,7 @@ Item {
       return
     }
     if (name === "openwindow") {
-      var fields = String(event.data || "").split(",")
+      const fields = String(event.data || "").split(",")
       if (fields.length < 3 || fields[2] !== root.backlightClass) return
       root._osdOpen = true
       root._osdAddress = fields[0]
@@ -299,7 +299,7 @@ Item {
       root.readBacklights()
       osdTimer.restart()
     } else if (name === "closewindow" && root._osdOpen) {
-      var closed = String(event.data || "").split(",")[0]
+      const closed = String(event.data || "").split(",")[0]
       if (closed !== root._osdAddress) return
       root._osdOpen = false
       root._osdAddress = ""

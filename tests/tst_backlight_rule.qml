@@ -25,7 +25,7 @@ TestCase {
 
   function destroyAndWait(rule, seen) {
     rule.destroy()
-    for (var i = 0; i < 100 && seen.length < 2; i++) wait(10)
+    for (let i = 0; i < 100 && seen.length < 2; i++) wait(10)
   }
 
   function test_the_rule_is_installed_when_the_plugin_loads() {
